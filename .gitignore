@@ -1,0 +1,9 @@
+.env
+events.db
+pending.json
+bot.log
+__pycache__/
+*.pyc
+*.jpg
+*.png
+!avatar_big.png

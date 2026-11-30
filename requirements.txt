@@ -1,0 +1,6 @@
+aiogram>=3.13,<4
+aiohttp>=3.9
+beautifulsoup4>=4.12
+APScheduler>=3.10
+playwright>=1.55
+Pillow>=10

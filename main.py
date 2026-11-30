@@ -1,0 +1,715 @@
+"""Telegram bot: Mogilev events with posters, time, price and ticket links.
+
+Run:  python main.py            (uses .env)
+Test: python main.py --once --dry-run   (no token needed)
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import html as html_mod
+import json
+import logging
+import os
+import re
+import socket
+import sys
+from dataclasses import asdict
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import aiohttp
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandObject
+from aiogram.types import (
+    BotCommand, CallbackQuery, ChatMemberUpdated, InlineKeyboardButton,
+    InlineKeyboardMarkup, Message,
+)
+
+from config import Config
+from filters import detect_status, match_keywords
+from formatter import HELP, Card, build_cards, render_card, render_digest, render_watchlist
+from models import MSK, Event
+from parsers import MdramaParser, MogilevInParser, SeatsParser, StarlightParser
+from parsers.seats import bookable_seances
+from screenshots import combine_images, grab_seat_screenshot
+from sender import Sender
+from storage import Storage
+
+log = logging.getLogger("mogilev-bot")
+
+PENDING_FILE = Path("pending.json")
+GENERIC_POSTER = "https://mogilev.in/source/front/afisha/i/afisha-vk.png"
+dp = Dispatcher()
+
+_instance_socket: socket.socket | None = None
+
+
+def acquire_single_instance() -> bool:
+    """One bot per machine: a localhost port is released automatically on exit."""
+    global _instance_socket
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 47891))
+        sock.listen(1)
+        _instance_socket = sock
+        return True
+    except OSError:
+        sock.close()
+        return False
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level, logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+
+def card_to_dict(c: Card) -> dict:
+    d = asdict(c)
+    d["date"] = c.date.isoformat() if c.date else None
+    return d
+
+
+def card_from_dict(d: dict) -> Card:
+    d = dict(d)
+    raw = d.pop("date", None)
+    d["date"] = date.fromisoformat(raw) if raw else None
+    return Card(**d)
+
+
+def load_pending() -> list[Card]:
+    if not PENDING_FILE.exists():
+        return []
+    try:
+        return [card_from_dict(x) for x in json.loads(PENDING_FILE.read_text(encoding="utf-8"))]
+    except Exception as exc:
+        log.warning("Не прочитали pending.json: %s", exc)
+        return []
+
+
+def save_pending(cards: list[Card]) -> None:
+    try:
+        PENDING_FILE.write_text(
+            json.dumps([card_to_dict(c) for c in cards], ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        log.warning("Не записали pending.json: %s", exc)
+
+
+def normalize_title(title: str) -> str:
+    return re.sub(r"[^a-zа-яё0-9]+", "", title.lower().replace("ё", "е"))
+
+
+BOILERPLATE = {
+    "гастрол", "гастроли", "спектакл", "спектакли", "музыкальн", "музыкальная",
+    "театр", "оперетт", "петербургск", "комеди", "комедия", "постановк",
+    "премьер", "прекрасн", "сказка", "сказки", "концерт", "выставк",
+    "фестивал", "мероприят", "новогодн", "представлен",
+}
+
+
+def title_words(title: str) -> set[str]:
+    """Significant words used to match an announcement with the city afisha."""
+    text = re.sub(r"[^a-zа-яё0-9\s]+", " ", title.lower().replace("ё", "е"))
+    return {w for w in text.split() if len(w) >= 4 and w not in BOILERPLATE}
+
+
+class App:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.storage = Storage(cfg.db_path)
+        self.bot: Bot | None = None
+        if not cfg.dry_run and cfg.bot_token:
+            self.bot = Bot(
+                token=cfg.bot_token,
+                default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+            )
+        self.sender = Sender(self.bot, dry_run=cfg.dry_run)
+        self.mogilev = MogilevInParser(cfg.lookahead_days)
+        self.mdrama = MdramaParser(max(cfg.lookahead_days, 60))
+        self.seats = SeatsParser()
+        self.starlight = StarlightParser()
+        self.seat_menus: dict[str, list[dict]] = {}
+        self.scan_lock = asyncio.Lock()
+        self._seed_keywords()
+
+    def _seed_keywords(self) -> None:
+        for word in self.cfg.hot_keywords:
+            self.storage.add_keyword(word, hot=True)
+        for word in self.cfg.watch_keywords:
+            self.storage.add_keyword(word, hot=False)
+        if self.cfg.target_chat_id:
+            self.storage.add_chat(self.cfg.target_chat_id, "TARGET_CHAT_ID")
+
+    def chat_ids(self) -> list[int]:
+        ids = self.storage.chats()
+        if self.cfg.target_chat_id and self.cfg.target_chat_id not in ids:
+            ids.append(self.cfg.target_chat_id)
+        return ids or ([0] if self.cfg.dry_run else [])
+
+    def words(self) -> tuple[list[str], list[str]]:
+        kws = self.storage.keywords()
+        return (
+            [w for w, hot in kws if hot],
+            [w for w, hot in kws if not hot],
+        )
+
+    async def collect_all(self, http: aiohttp.ClientSession) -> list[Event]:
+        results = await asyncio.gather(
+            self.mogilev.collect(http),
+            self.mdrama.collect(http),
+            self.seats.collect(http),
+            self.starlight.collect(http),
+            return_exceptions=True,
+        )
+        seat_map = results[2] if isinstance(results[2], dict) else {}
+        star_map = results[3] if isinstance(results[3], dict) else {}
+        events: list[Event] = []
+        for res in results:
+            if isinstance(res, Exception):
+                log.warning("Источник упал: %s", res)
+            elif isinstance(res, list):
+                events.extend(res)
+
+        # Склейка: сначала по источнику+id, затем похожие названия разных источников.
+        by_key: dict[str, Event] = {}
+        for e in events:
+            base = by_key.get(e.key)
+            if base is None:
+                by_key[e.key] = e
+                continue
+            for s in e.sessions:
+                if s not in base.sessions:
+                    base.sessions.append(s)
+            if not base.image_url and e.image_url:
+                base.image_url = e.image_url
+            if not base.ticket_url and e.ticket_url:
+                base.ticket_url = e.ticket_url
+
+        merged = list(by_key.values())
+        city_events = [e for e in merged if e.source == "mogilev.in"]
+        for ann in [e for e in merged if e.source == "mdrama.by"]:
+            ann_words = title_words(ann.title)
+            twin = None
+            if ann_words:
+                for c in city_events:
+                    common = ann_words & title_words(c.title)
+                    if len(common) >= 2 or (common and max(map(len, common)) >= 5):
+                        twin = c
+                        break
+            if twin is not None:
+                for s in ann.sessions:
+                    if s not in twin.sessions:
+                        twin.sessions.append(s)
+                if not twin.image_url and ann.image_url:
+                    twin.image_url = ann.image_url
+                if not twin.ticket_url and ann.ticket_url:
+                    twin.ticket_url = ann.ticket_url
+                if not twin.description and ann.description:
+                    twin.description = ann.description
+                merged.remove(ann)
+
+        for event in merged:
+            if not event.image_url:
+                event.image_url = GENERIC_POSTER
+            matched = SeatsParser.match(event.title, seat_map)
+            if not matched and event.category.startswith("🎬"):
+                matched = StarlightParser.match(event.title, star_map)
+            if matched:
+                available = bookable_seances(matched)
+                event.seances = available or matched
+                if available:
+                    event.seat_url = available[0]["url"]
+        return merged
+
+    async def enrich_for(self, http: aiohttp.ClientSession, events: list[Event]) -> None:
+        hot, watch = self.words()
+        targets = []
+        for e in events:
+            is_hot, hits = match_keywords(e, hot, watch)
+            if e.source != "mogilev.in":
+                continue
+            if hits and e.category.startswith(("🎭", "🎪", "🎬")):
+                targets.append(e)
+        await asyncio.gather(*(self.mogilev.enrich(http, e) for e in targets), return_exceptions=True)
+
+    async def scan(self, digest: bool = False) -> None:
+        async with self.scan_lock:
+            async with aiohttp.ClientSession() as http:
+                events = await self.collect_all(http)
+                await self.enrich_for(http, events)
+
+            for event in events:
+                if event.seat_url:
+                    first = event.sessions[0].date_label if event.sessions else ""
+                    self.storage.save_seat(event.key, event.title, event.seat_url,
+                                           first, event.seances)
+
+            hot, watch = self.words()
+            pending = load_pending()
+            chats = self.chat_ids()
+            sent = 0
+
+            for event in events:
+                is_hot, hits = match_keywords(event, hot, watch)
+                if not hits:
+                    continue
+                status = detect_status(event.description + " " + event.title)
+                for card in build_cards(event, is_hot, hits, status):
+                    state = self.storage.check(card.key, card.date_label,
+                                               card.fingerprint(), card.status)
+                    if state == "same" or self.storage.is_ignored(card.key):
+                        continue
+                    prefix = "🔥 новая дата" if state == "new" else "♻️ обновление"
+                    log.info("%s: %s — %s", prefix, card.title, card.date_label)
+
+                    if is_hot:
+                        ok_any = False
+                        for chat_id in chats:
+                            ok = await self.send_card_with_seat(chat_id, card)
+                            ok_any = ok_any or ok
+                            sent += int(ok)
+                        if not ok_any:
+                            self.storage.reset(card.key, card.date_label)
+                    elif not digest:
+                        pending.append(card)
+
+            save_pending(pending)
+            log.info("Скан завершён: событий %s, отправлено карт %s, в дайджесте %s",
+                     len(events), sent, len(pending))
+
+    async def send_digest(self, days: int = 1) -> None:
+        pending = load_pending()
+        today = datetime.now(MSK).date()
+        limit = today + timedelta(days=days - 1)
+
+        # Всегда пересобираем афишу: /now после предыдущего /now не должен
+        # показывать «ничего не нашлось», а карточки получают свежие постеры.
+        async with aiohttp.ClientSession() as http:
+            events = await self.collect_all(http)
+            await self.enrich_for(http, events)
+        hot, watch = self.words()
+        for e in events:
+            is_hot, hits = match_keywords(e, hot, watch)
+            if not hits:
+                continue
+            status = detect_status(e.description + " " + e.title)
+            for card in build_cards(e, is_hot, hits, status):
+                if card.date and card.date <= limit and card not in pending:
+                    pending.append(card)
+
+        # Убираем прошедшие даты и дубликаты.
+        fresh: list[Card] = []
+        seen_cards: set[str] = set()
+        for c in pending:
+            if c.date and c.date < today:
+                continue
+            fp = (c.key, c.date_label)
+            if fp in seen_cards:
+                continue
+            seen_cards.add(fp)
+            fresh.append(c)
+
+        label = "сегодня" if days == 1 else f"ближайшие {days} дней"
+
+        # Одна подробная карточка на событие: постер, время, цена, краткое
+        # описание и ссылка на билеты. Без компактного списка-простыни.
+        by_event: dict[str, Card] = {}
+        for c in fresh:
+            if c.key not in by_event:
+                by_event[c.key] = c
+        cards = sorted(
+            by_event.values(),
+            key=lambda c: (not c.hot, not c.priority, c.date or date.max),
+        )[:20]
+
+        for chat_id in self.chat_ids():
+            await self.sender.send_text(
+                chat_id,
+                f"📋 <b>Афиша на {html_mod.escape(label)}</b> — {len(fresh)} событий.\n"
+                "Ниже все события подробно: постер, время, цена и ссылка на билеты.",
+            )
+            for card in cards:
+                await self.send_card_with_seat(chat_id, card)
+            if len(by_event) > len(cards):
+                await self.sender.send_text(
+                    chat_id,
+                    f"Показаны первые {len(cards)} событий. Остальные {len(by_event) - len(cards)} "
+                    "появятся в следующем дайджесте или по команде /week.",
+                )
+
+        save_pending([])
+
+    async def send_card_with_seat(self, chat_id: int, card: Card,
+                                  with_seat: bool = True) -> bool:
+        """Poster card first, fresh seat-map screenshot right after it."""
+        if with_seat and card.seat_url:
+            seats = await grab_seat_screenshot(card.seat_url)
+            if seats:
+                poster = await self.sender._poster(card.image_url)
+                if poster:
+                    return await self.sender.send_album(
+                        chat_id, poster, seats, render_card(card),
+                        self.sender.keyboard(card),
+                    )
+        return await self.sender.send_card(chat_id, card)
+
+    async def send_seat_screen(self, chat_id: int, key: str | None = None,
+                               query: str = "") -> None:
+        """Send a fresh screenshot of the interactive seat map on demand."""
+        row = self.storage.seat(key) if key else None
+        if row is None and query:
+            words = {w for w in re.split(r"\W+", query.lower()) if len(w) >= 4}
+            for candidate in self.storage.seats():
+                if any(w in candidate["title"].lower() for w in words):
+                    row = candidate
+                    break
+        if row is None:
+            rows = self.storage.seats()
+            row = rows[0] if rows else None
+        if row is None:
+            await self.sender.send_text(chat_id, "Пока нет событий со схемой зала.")
+            return
+
+        available = bookable_seances(row.get("seances") or [])
+        if not available:
+            await self.sender.send_text(
+                chat_id,
+                f"🪑 {html_mod.escape(row['title'])}\n"
+                "На ближайшие даты онлайн-бронирование закрыто — показываю следующую дату.",
+            )
+            return
+        row = {**row, "seances": available, "url": available[0]["url"],
+               "date_label": available[0].get("date", row.get("date_label", ""))}
+
+        data = await grab_seat_screenshot(row["url"])
+        caption = (
+            f"🪑 <b>Схема зала</b> · {html_mod.escape(row['title'])}\n"
+            f"📅 {html_mod.escape(row['date_label'])}\n"
+            "<i>Актуально на момент запроса</i>"
+        )
+        if data:
+            await self.sender.send_photo_bytes(chat_id, data, caption)
+        else:
+            await self.sender.send_text(
+                chat_id,
+                f"{caption}\nСхема не загрузилась, откройте её напрямую: {row['url']}",
+            )
+
+
+# ---------- Telegram handlers ----------
+@dp.message(Command("start"))
+async def cmd_start(message: Message) -> None:
+    app: App = dp["app"]
+    app.storage.add_chat(message.chat.id, message.chat.title or "")
+    await message.answer(
+        "👋 Привет! Буду присылать афишу Могилёва с постерами, ценой и ссылкой на билеты.\n\n"
+        "Чтобы получать алерты в группе — добавь меня туда и напиши /connect.\n"
+        "Посмотреть, как это выглядит: /now\n" + HELP.split("\n\n", 1)[1]
+    )
+
+
+@dp.message(Command("connect"))
+async def cmd_connect(message: Message) -> None:
+    app: App = dp["app"]
+    app.storage.add_chat(message.chat.id, message.chat.title or "")
+    await message.answer("✅ Подключил этот чат. Сюда придут алерты и дайджест.")
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(HELP)
+
+
+@dp.message(Command("now"))
+async def cmd_now(message: Message) -> None:
+    app: App = dp["app"]
+    await message.answer("Собираю афишу на сегодня…")
+    await app.send_digest(days=1)
+
+
+@dp.message(Command("week"))
+async def cmd_week(message: Message) -> None:
+    app: App = dp["app"]
+    await message.answer("Собираю афишу на неделю…")
+    await app.send_digest(days=7)
+
+
+@dp.message(Command("watch"))
+async def cmd_watch(message: Message) -> None:
+    app: App = dp["app"]
+    kws = app.storage.keywords()
+    hot = [(w, h) for w, h in kws if h]
+    other = [(w, h) for w, h in kws if not h]
+    await message.answer(render_watchlist(hot, other))
+
+
+@dp.message(Command("status"))
+async def cmd_status(message: Message) -> None:
+    app: App = dp["app"]
+    stats = app.storage.stats()
+    chats = app.chat_ids()
+    await message.answer(
+        f"🤖 Статус\n• Событий в базе: {stats['events']}\n"
+        f"• Чатов: {stats['chats']}\n• Слов: {stats['keywords']}\n"
+        f"• Опрос каждые {app.cfg.poll_minutes} мин\n"
+        f"• Дайджест: {app.cfg.digest_hour:02d}:{app.cfg.digest_minute:02d}\n"
+        f"• В очереди дайджеста: {len(load_pending())}"
+    )
+
+
+@dp.message(Command("seat"))
+async def cmd_seat(message: Message, command: CommandObject) -> None:
+    app: App = dp["app"]
+    query = (command.args or "").strip()
+    await message.answer("Делаю актуальный скрин схемы зала…")
+    for chat_id in app.chat_ids():
+        await app.send_seat_screen(chat_id, query=query)
+
+
+@dp.message(Command("mute"))
+async def cmd_mute(message: Message) -> None:
+    app: App = dp["app"]
+    app.storage.mute_chat(message.chat.id, False)
+    await message.answer("🔕 Выключил рассылку в этом чате. Включить: /unmute")
+
+
+@dp.message(Command("unmute"))
+async def cmd_unmute(message: Message) -> None:
+    app: App = dp["app"]
+    app.storage.add_chat(message.chat.id, message.chat.title or "")
+    await message.answer("🔔 Рассылка включена.")
+
+
+@dp.message(F.text)
+async def cmd_text(message: Message) -> None:
+    app: App = dp["app"]
+    raw = (message.text or "").strip()
+    cmd, _, arg = raw.partition(" ")
+    cmd = cmd.split("@")[0].lower()
+
+    if cmd in ("/add", "/add!"):
+        if not arg.strip():
+            await message.answer("Напишите слово, например: <code>/add чайка</code>")
+            return
+        app.storage.add_keyword(arg.strip(), hot=(cmd == "/add!"))
+        mode = "мгновенно" if cmd == "/add!" else "в дайджест"
+        await message.answer(f"✅ Слежу за «{arg.strip()}» — {mode}. /watch")
+    elif cmd == "/seat":
+        await message.answer("Делаю актуальный скрин схемы зала…")
+        for chat_id in app.chat_ids():
+            await app.send_seat_screen(chat_id, query=arg.strip())
+    elif cmd == "/del":
+        if app.storage.remove_keyword(arg.strip()):
+            await message.answer(f"🗑 Убрал «{arg.strip()}». /watch")
+        else:
+            await message.answer("Такого слова нет. /watch")
+
+
+@dp.my_chat_member()
+async def on_chat_member(event: ChatMemberUpdated) -> None:
+    app: App = dp["app"]
+    status = event.new_chat_member.status
+    if status in {"member", "administrator", "creator"}:
+        app.storage.add_chat(event.chat.id, event.chat.title or "")
+        await app.bot.send_message(
+            event.chat.id,
+            "👋 Привет! Подключился к этой группе. Алерты и дайджест придут сюда.\n"
+            "Настроить слова: /watch",
+        )
+
+
+@dp.callback_query(F.data.startswith("seat:"))
+async def on_seat(call: CallbackQuery) -> None:
+    app: App = dp["app"]
+    key = (call.data or "").split(":", 1)[1]
+    row = app.storage.seat(key)
+    seances = bookable_seances((row or {}).get("seances") or [])
+    if not seances:
+        await call.answer("На ближайшие даты бронирование уже закрыто", show_alert=False)
+        return
+    app.seat_menus[key] = seances[:12]
+    buttons = [
+        InlineKeyboardButton(
+            text=f"{s.get('date') or 'дата'} · {s.get('time') or 'сеанс'}",
+            callback_data=f"seatdate:{key}:{i}",
+        )
+        for i, s in enumerate(app.seat_menus[key])
+    ]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton(text="← Назад", callback_data=f"seatback:{key}")])
+    await call.answer("Выберите дату", show_alert=False)
+    try:
+        await call.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    except Exception:
+        await call.message.answer(
+            "🪑 <b>Выберите дату</b> — пришлю схему именно этого сеанса:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+
+@dp.callback_query(F.data.startswith("seatback:"))
+async def on_seat_back(call: CallbackQuery) -> None:
+    app: App = dp["app"]
+    key = (call.data or "").split(":", 1)[1]
+    row = app.storage.seat(key) or {}
+    markup = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🪑 Схема зала", url=row.get("url", "https://starcinema.by")),
+        InlineKeyboardButton(text="📸 Скрин мест", callback_data=f"seat:{key}"),
+    ]])
+    await call.answer("Назад", show_alert=False)
+    try:
+        await call.message.edit_reply_markup(reply_markup=markup)
+    except Exception:
+        pass
+
+
+@dp.callback_query(F.data.startswith("seatdate:"))
+async def on_seat_date(call: CallbackQuery) -> None:
+    app: App = dp["app"]
+    _, key, index = (call.data or "").split(":", 2)
+    row = app.storage.seat(key)
+    seances = app.seat_menus.get(key) or bookable_seances((row or {}).get("seances") or [])
+    try:
+        seance = seances[int(index)]
+    except (ValueError, IndexError):
+        await call.answer("Меню обновилось — выберите дату заново", show_alert=False)
+        fallback = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📸 Скрин мест", callback_data=f"seat:{key}"),
+        ]])
+        await call.message.edit_reply_markup(reply_markup=fallback)
+        return
+    await call.answer("Делаю скрин мест…", show_alert=False)
+    caption = (
+        f"🪑 <b>Схема зала</b> · {html_mod.escape((row or {}).get('title', ''))}\n"
+        f"📅 {html_mod.escape(seance.get('date', ''))} · {html_mod.escape(seance.get('time', ''))}\n"
+        "<i>Актуально на момент запроса</i>"
+    )
+    data = await grab_seat_screenshot(seance["url"])
+    for chat_id in app.chat_ids():
+        if data:
+            await app.sender.send_photo_bytes(chat_id, data, caption)
+        else:
+            await app.sender.send_text(chat_id, f"{caption}\n{seance['url']}")
+
+
+@dp.callback_query(F.data.startswith("ignore:"))
+async def on_ignore(call: CallbackQuery) -> None:
+    app: App = dp["app"]
+    key = (call.data or "").split(":", 1)[1]
+    app.storage.ignore(key)
+    await call.answer("Скрыл это событие ✅", show_alert=False)
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+
+
+async def run_once(app: App) -> None:
+    await app.scan()
+    await app.send_digest(days=1)
+
+
+async def run_bot(app: App) -> None:
+    from aiohttp import web
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    # Minimal health endpoint so Koyeb/Render keep the service "healthy".
+    health_app = web.Application()
+    health_app.router.add_get("/", lambda request: web.Response(text="ok"))
+    runner = web.AppRunner(health_app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()
+
+    await app.bot.set_my_commands([
+        BotCommand(command="start", description="Запуск"),
+        BotCommand(command="now", description="Афиша на сегодня"),
+        BotCommand(command="week", description="Афиша на неделю"),
+        BotCommand(command="watch", description="Слова слежения"),
+        BotCommand(command="add", description="Добавить слово"),
+        BotCommand(command="del", description="Удалить слово"),
+        BotCommand(command="status", description="Статус"),
+        BotCommand(command="seat", description="Скрин свободных мест"),
+        BotCommand(command="help", description="Справка"),
+    ])
+    dp["app"] = app
+
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(app.scan, IntervalTrigger(minutes=app.cfg.poll_minutes),
+                      id="scan", replace_existing=True, max_instances=1)
+    scheduler.add_job(app.send_digest, CronTrigger(
+        hour=app.cfg.digest_hour, minute=app.cfg.digest_minute),
+        kwargs={"days": 1}, id="digest", replace_existing=True, max_instances=1)
+    scheduler.start()
+
+    log.info("Бот запущен. Опрос каждые %s мин, дайджест в %02d:%02d",
+             app.cfg.poll_minutes, app.cfg.digest_hour, app.cfg.digest_minute)
+    try:
+        await app.scan()
+        await dp.start_polling(app.bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        scheduler.shutdown(wait=False)
+        await app.sender.close()
+        await app.bot.session.close()
+        await runner.cleanup()
+
+
+async def amain(cfg: Config) -> None:
+    if not cfg.dry_run and not cfg.once and not acquire_single_instance():
+        log.info("Бот уже запущен — второй экземпляр не создаём.")
+        return
+    app = App(cfg)
+    if cfg.once or cfg.dry_run:
+        try:
+            await run_once(app)
+        finally:
+            await app.sender.close()
+        return
+    await run_bot(app)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Могилёв: афиша в Telegram")
+    parser.add_argument("--once", action="store_true", help="один проход и выход")
+    parser.add_argument("--dry-run", action="store_true", help="печатать в консоль, без токена")
+    parser.add_argument("--env", default=".env", help="путь к .env")
+    args = parser.parse_args()
+
+    cfg = Config.from_env()
+    if args.env != ".env":
+        from config import load_dotenv
+        load_dotenv(args.env)
+        cfg = Config.from_env()
+    cfg.once = cfg.once or args.once
+    cfg.dry_run = cfg.dry_run or args.dry_run
+    if cfg.dry_run:
+        cfg.once = True
+
+    # Windows-консоль часто работает в cp1251 и падает на эмодзи/стрелках.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    setup_logging(cfg.log_level)
+    if not cfg.dry_run and not cfg.bot_token:
+        log.error("Нет BOT_TOKEN. Запустите: python main.py --once --dry-run "
+                  "или укажите токен в .env")
+        sys.exit(1)
+
+    try:
+        asyncio.run(amain(cfg))
+    except KeyboardInterrupt:
+        log.info("Остановлено пользователем")
+
+
+if __name__ == "__main__":
+    main()

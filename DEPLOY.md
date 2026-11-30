@@ -1,0 +1,84 @@
+# Перенос бота с ПК в облако
+
+Бот — обычный long-running Python-процесс. Ему нужен постоянно работающий сервер (не serverless с таймаутами), плюс чуть диска под Chromium (скрины зала).
+
+## Вариант 1 (рекомендую): Oracle Cloud Always Free
+
+У Oracle есть постоянно бесплатный ARM-сервер: **4 ядра / 24 ГБ ОЗУ без срока действия**. Этого хватает с запасом. Регистрация с картой, но списаний нет, если не переходить на платные тарифы.
+
+### Шаги
+
+1. Зарегистрируйтесь → Create a VM Instance → Image: **Ubuntu 24.04 ARM**, Shape: **VM.Standard.A1.Flex** (4 OCPU / 24 GB), сеть — default, публичный IP.
+2. Откройте порт/подключитесь по SSH.
+3. Подготовьте сервер:
+
+```bash
+sudo apt update && sudo apt -y install python3-venv python3-pip git
+sudo mkdir -p /opt/mogilev-bot && sudo chown $USER /opt/mogilev-bot
+cd /opt/mogilev-bot
+python3 -m venv venv
+venv/bin/pip install -U pip
+```
+
+4. Скопируйте сюда файлы проекта (кроме `.env`, `events.db`, `bot.log`).
+5. Установите зависимости и браузер для скринов:
+
+```bash
+venv/bin/pip install -r requirements.txt
+venv/bin/playwright install chromium --with-deps
+```
+
+6. Создайте `.env` (без кавычек вокруг токена):
+
+```bash
+nano /opt/mogilev-bot/.env
+```
+
+```
+BOT_TOKEN=ваш_токен
+TARGET_CHAT_ID=-1005807649478
+POLL_MINUTES=10
+DIGEST_HOUR=9
+DIGEST_MINUTE=0
+```
+
+7. systemd-сервис:
+
+```bash
+sudo cp mogilev-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now mogilev-bot
+sudo systemctl status mogilev-bot
+```
+
+Логи: `journalctl -u mogilev-bot -f`.
+
+## Вариант 2: Koyeb / Render (Docker)
+
+В репозитории есть `Dockerfile` и `Procfile`.
+
+- Koyeb: New App → Deploy from GitHub → Environment: Docker → добавить переменные окружения из `.env` → Deploy.
+- Render: New → Background Worker → Dockerfile → добавить Environment Variables → Deploy.
+
+**Минусы бесплатных tier у Koyeb/Render:** могут засыпать при неактивности и просыпаться с задержкой; диск часто временный, поэтому `events.db` и `pending.json` сбрасываются при redeploy (бот снова пришлёт уже отправленные события). Для alerts «первым купить билет» надёжнее Oracle.
+
+## Вариант 3: Google Cloud Run
+
+Можно собрать контейнер и запустить как сервис с `--min-instances 1` (иначе будет cold start). Бесплатная квота есть, но при `min-instances=1` могут пойти списания сверх квоты.
+
+## Переменные окружения
+
+| Переменная | Назначение |
+|---|---|
+| `BOT_TOKEN` | токен от @BotFather |
+| `TARGET_CHAT_ID` | ID группы (`-100…`) |
+| `POLL_MINUTES` | интервал опроса |
+| `DIGEST_HOUR`, `DIGEST_MINUTE` | время дайджеста (Минск) |
+| `LOOKAHEAD_DAYS` | глубина афиши |
+| `DRY_RUN`, `ONCE` | только для теста |
+
+## Важно
+
+- Токен и `.env` **не коммитить** в git (они в `.dockerignore`/`.gitignore`).
+- Если бот уже запущен дома, перед переносом остановите его — иначе два экземпляра будут слать дубли (защита от второго экземпляра работает только на одном компьютере).
+- Для полной переносимости базы можно примонтировать том и хранить `events.db` на нём.

@@ -1,0 +1,16 @@
+[Unit]
+Description=Mogilev events Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/mogilev-bot
+EnvironmentFile=/opt/mogilev-bot/.env
+ExecStart=/opt/mogilev-bot/venv/bin/python /opt/mogilev-bot/main.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
