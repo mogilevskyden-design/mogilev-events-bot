@@ -42,6 +42,7 @@ class Config:
     dry_run: bool = False
     once: bool = False
     log_level: str = "INFO"
+    self_ping_url: str = ""
 
     # Слова, при совпадении с которыми событие уходит МГНОВЕННО.
     hot_keywords: list[str] = field(default_factory=lambda: [
@@ -76,6 +77,7 @@ class Config:
             dry_run=_bool("DRY_RUN", False),
             once=_bool("ONCE", False),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+            self_ping_url=os.getenv("SELF_PING_URL", "").strip(),
         )
 
     @property

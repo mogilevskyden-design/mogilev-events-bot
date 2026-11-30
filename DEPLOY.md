@@ -64,7 +64,27 @@ cd "C:\Users\Asus\Documents\Проект по умолчанию\mogilev-events-
 
 Скрипт сам скачает CLI, откроет браузер для логина, создаст приложение `mogilev-bot`, прочитает переменные из `.env` и задеплоит сервис `mogilev-events-bot` как worker с Docker-сборкой.
 
-## Вариант 2: Koyeb / Render (Docker)
+## Вариант 2: Render (если Koyeb не работает)
+
+1. `dashboard.render.com` → Sign in with GitHub.
+2. New → **Web Service** → выбрать репозиторий `mogilev-events-bot`.
+3. Environment: **Docker**, план **Free**.
+4. Environment Variables:
+
+```
+BOT_TOKEN=...
+TARGET_CHAT_ID=-1005807649478
+POLL_MINUTES=10
+DIGEST_HOUR=9
+DIGEST_MINUTE=0
+SELF_PING_URL=https://mogilev-events-bot.onrender.com
+```
+
+5. Create Web Service.
+
+`SELF_PING_URL` нужен, потому что бесплатный Render засыпает через 15 минут без входящих запросов — бот сам пингует свой адрес каждые 5 минут.
+
+## Вариант 3: Koyeb / Render (Docker)
 
 В репозитории есть `Dockerfile` и `Procfile`.
 

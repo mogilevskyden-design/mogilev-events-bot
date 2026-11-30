@@ -345,6 +345,17 @@ class App:
 
         save_pending([])
 
+    async def ping_self(self) -> None:
+        """Keep the free Render web service awake (it sleeps after 15m idle)."""
+        if not self.cfg.self_ping_url:
+            return
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.get(self.cfg.self_ping_url, timeout=aiohttp.ClientTimeout(total=10)):
+                    pass
+        except Exception as exc:
+            log.debug("self-ping failed: %s", exc)
+
     async def send_card_with_seat(self, chat_id: int, card: Card,
                                   with_seat: bool = True) -> bool:
         """Poster card first, fresh seat-map screenshot right after it."""
@@ -647,6 +658,9 @@ async def run_bot(app: App) -> None:
     scheduler.add_job(app.send_digest, CronTrigger(
         hour=app.cfg.digest_hour, minute=app.cfg.digest_minute),
         kwargs={"days": 1}, id="digest", replace_existing=True, max_instances=1)
+    if app.cfg.self_ping_url:
+        scheduler.add_job(app.ping_self, IntervalTrigger(minutes=5),
+                          id="self_ping", replace_existing=True, max_instances=1)
     scheduler.start()
 
     log.info("Бот запущен. Опрос каждые %s мин, дайджест в %02d:%02d",
