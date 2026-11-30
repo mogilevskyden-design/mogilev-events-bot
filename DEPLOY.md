@@ -53,6 +53,17 @@ sudo systemctl status mogilev-bot
 
 Логи: `journalctl -u mogilev-bot -f`.
 
+## Koyeb, если веб-дашборд не загружается
+
+Используйте CLI — он не зависит от дашборда:
+
+```powershell
+cd "C:\Users\Asus\Documents\Проект по умолчанию\mogilev-events-bot"
+.\deploy_koyeb.ps1
+```
+
+Скрипт сам скачает CLI, откроет браузер для логина, создаст приложение `mogilev-bot`, прочитает переменные из `.env` и задеплоит сервис `mogilev-events-bot` как worker с Docker-сборкой.
+
 ## Вариант 2: Koyeb / Render (Docker)
 
 В репозитории есть `Dockerfile` и `Procfile`.
