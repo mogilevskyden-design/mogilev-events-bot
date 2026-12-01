@@ -53,6 +53,22 @@ class Storage:
                     date_label TEXT NOT NULL DEFAULT '',
                     seances TEXT NOT NULL DEFAULT '[]'
                 );
+                CREATE TABLE IF NOT EXISTS tour_events (
+                    event_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    date_label TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    place TEXT NOT NULL DEFAULT '',
+                    is_kz INTEGER NOT NULL DEFAULT 0,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tour_chats (
+                    chat_id INTEGER PRIMARY KEY,
+                    mode TEXT NOT NULL DEFAULT 'off',
+                    updated_at TEXT NOT NULL
+                );
             """)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(seat_cache)")}
             if "seances" not in cols:
@@ -190,6 +206,89 @@ class Storage:
             ).fetchone()
             return self._seat_row(row) if row else None
 
+    # ---------- The Neighbourhood tour ----------
+    def tour_check(self, row: dict[str, Any]) -> str:
+        """Return 'new', 'changed' or 'same' for a tour date and store its state."""
+        now = datetime.now(timezone.utc).isoformat()
+        event_id = str(row.get("event_id", ""))
+        fingerprint = str(row.get("fingerprint", ""))
+        status = str(row.get("status", ""))
+        with self.lock, self.conn:
+            old = self.conn.execute(
+                "SELECT fingerprint, status FROM tour_events WHERE event_id=?", (event_id,)
+            ).fetchone()
+            if old is None:
+                self.conn.execute(
+                    "INSERT INTO tour_events(event_id,title,date_label,fingerprint,status,place,"
+                    "is_kz,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (event_id, row.get("title", ""), row.get("date_label", ""), fingerprint,
+                     status, row.get("place", ""), int(bool(row.get("is_kz"))), now, now),
+                )
+                return "new"
+            result = "changed" if (old["fingerprint"] != fingerprint or
+                                   old["status"] != status) else "same"
+            self.conn.execute(
+                "UPDATE tour_events SET title=?,date_label=?,fingerprint=?,status=?,place=?,"
+                "is_kz=?,last_seen=? WHERE event_id=?",
+                (row.get("title", ""), row.get("date_label", ""), fingerprint, status,
+                 row.get("place", ""), int(bool(row.get("is_kz"))), now, event_id),
+            )
+            return result
+
+    def tour_state(self, event_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT event_id,date_label,fingerprint,status,place,is_kz FROM tour_events "
+                "WHERE event_id=?", (event_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def tour_count(self) -> int:
+        with self.lock:
+            return self.conn.execute("SELECT COUNT(*) FROM tour_events").fetchone()[0]
+
+    def tour_events(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [dict(r) for r in self.conn.execute(
+                "SELECT event_id,title,date_label,status,place,is_kz FROM tour_events "
+                "ORDER BY date_label")]
+        
+    def tour_subscribe(self, chat_id: int, mode: str = "all") -> None:
+        if mode not in {"all", "kz", "off"}:
+            mode = "all"
+        with self.lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO tour_chats(chat_id,mode,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET mode=excluded.mode, "
+                "updated_at=excluded.updated_at",
+                (chat_id, mode, datetime.now(timezone.utc).isoformat()),
+            )
+
+    def tour_has_chat(self, chat_id: int) -> bool:
+        with self.lock:
+            return self.conn.execute(
+                "SELECT 1 FROM tour_chats WHERE chat_id=?", (chat_id,)
+            ).fetchone() is not None
+
+    def tour_mode(self, chat_id: int) -> str:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT mode FROM tour_chats WHERE chat_id=?", (chat_id,)
+            ).fetchone()
+            return row["mode"] if row else "off"
+
+    def tour_subscribers(self, mode: str | None = None) -> list[tuple[int, str]]:
+        with self.lock:
+            if mode:
+                rows = self.conn.execute(
+                    "SELECT chat_id,mode FROM tour_chats WHERE mode=?", (mode,)
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT chat_id,mode FROM tour_chats WHERE mode IN ('all','kz')"
+                ).fetchall()
+            return [(r["chat_id"], r["mode"]) for r in rows]
+
     def stats(self) -> dict[str, Any]:
         with self.lock:
             events = self.conn.execute("SELECT COUNT(*) FROM seen").fetchone()[0]
@@ -197,4 +296,6 @@ class Storage:
                 "events": events,
                 "chats": len(self.chats(enabled_only=False)),
                 "keywords": len(self.keywords()),
+                "tour_events": self.tour_count(),
+                "tour_subs": len(self.tour_subscribers()),
             }

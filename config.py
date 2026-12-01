@@ -43,6 +43,14 @@ class Config:
     once: bool = False
     log_level: str = "INFO"
     self_ping_url: str = ""
+    # Отдельный трекинг тура The Neighbourhood (Казахстан + весь мир).
+    tour_poll_minutes: int = 10
+    tour_api_url: str = (
+        "https://cdn.seated.com/api/public/v1/artists/"
+        "d2e9696e-82f9-4cc2-9007-b1456b5f15d7/tour-events"
+    )
+    tour_artist_name: str = "The Neighbourhood — Wourld Tour II"
+    tour_default_mode: str = "all"
 
     # Слова, при совпадении с которыми событие уходит МГНОВЕННО.
     hot_keywords: list[str] = field(default_factory=lambda: [
@@ -78,6 +86,14 @@ class Config:
             once=_bool("ONCE", False),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
             self_ping_url=os.getenv("SELF_PING_URL", "").strip(),
+            tour_poll_minutes=_int("TOUR_POLL_MINUTES", 10),
+            tour_api_url=os.getenv("TOUR_API_URL", "").strip() or (
+                "https://cdn.seated.com/api/public/v1/artists/"
+                "d2e9696e-82f9-4cc2-9007-b1456b5f15d7/tour-events"
+            ),
+            tour_artist_name=os.getenv("TOUR_ARTIST_NAME", "").strip() or
+                "The Neighbourhood — Wourld Tour II",
+            tour_default_mode=os.getenv("TOUR_DEFAULT_MODE", "all").strip().lower(),
         )
 
     @property

@@ -77,6 +77,8 @@ TARGET_CHAT_ID=-1005807649478
 POLL_MINUTES=10
 DIGEST_HOUR=9
 DIGEST_MINUTE=0
+TOUR_POLL_MINUTES=10
+TOUR_DEFAULT_MODE=all
 SELF_PING_URL=https://mogilev-events-bot.onrender.com
 ```
 
@@ -103,7 +105,9 @@ SELF_PING_URL=https://mogilev-events-bot.onrender.com
 |---|---|
 | `BOT_TOKEN` | токен от @BotFather |
 | `TARGET_CHAT_ID` | ID группы (`-100…`) |
-| `POLL_MINUTES` | интервал опроса |
+| `POLL_MINUTES` | интервал опроса афиши Могилёва |
+| `TOUR_POLL_MINUTES` | отдельный опрос тура The Neighbourhood |
+| `TOUR_DEFAULT_MODE` | стартовая подписка основного чата: `all` / `kz` / `off` |
 | `DIGEST_HOUR`, `DIGEST_MINUTE` | время дайджеста (Минск) |
 | `LOOKAHEAD_DAYS` | глубина афиши |
 | `DRY_RUN`, `ONCE` | только для теста |

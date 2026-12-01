@@ -209,7 +209,7 @@ class Sender:
             log.warning("Не отправили скрин мест в чат %s: %s", chat_id, exc)
             return False
 
-    async def send_text(self, chat_id: int, text: str) -> bool:
+    async def send_text(self, chat_id: int, text: str, reply_markup=None) -> bool:
         if self.dry_run or self.bot is None:
             print("\n" + "=" * 60)
             print(f"→ чат {chat_id}")
@@ -217,9 +217,11 @@ class Sender:
             print("=" * 60)
             return True
         try:
-            for part in self._chunks(text, 3500):
+            parts = self._chunks(text, 3500)
+            for index, part in enumerate(parts):
+                markup = reply_markup if index == len(parts) - 1 else None
                 await self._call(self.bot.send_message, chat_id=chat_id, text=part,
-                                 disable_web_page_preview=True)
+                                 disable_web_page_preview=True, reply_markup=markup)
             return True
         except Exception as exc:
             log.warning("Не отправили сообщение в чат %s: %s", chat_id, exc)

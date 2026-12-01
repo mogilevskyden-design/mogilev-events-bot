@@ -32,7 +32,8 @@ from config import Config
 from filters import detect_status, match_keywords
 from formatter import HELP, Card, build_cards, render_card, render_digest, render_watchlist
 from models import MSK, Event
-from parsers import MdramaParser, MogilevInParser, SeatsParser, StarlightParser
+from parsers import MdramaParser, MogilevInParser, SeatsParser, StarlightParser, TourParser
+from parsers.nbhd_tour import SITE_URL, TourEvent, render_tour_event, render_tour_list
 from parsers.seats import bookable_seances
 from screenshots import combine_images, grab_seat_screenshot
 from sender import Sender
@@ -134,9 +135,12 @@ class App:
         self.mdrama = MdramaParser(max(cfg.lookahead_days, 60))
         self.seats = SeatsParser()
         self.starlight = StarlightParser()
+        self.tour = TourParser(cfg.tour_api_url, cfg.tour_artist_name)
         self.seat_menus: dict[str, list[dict]] = {}
         self.scan_lock = asyncio.Lock()
+        self.tour_lock = asyncio.Lock()
         self._seed_keywords()
+        self._seed_tour()
 
     def _seed_keywords(self) -> None:
         for word in self.cfg.hot_keywords:
@@ -145,6 +149,12 @@ class App:
             self.storage.add_keyword(word, hot=False)
         if self.cfg.target_chat_id:
             self.storage.add_chat(self.cfg.target_chat_id, "TARGET_CHAT_ID")
+
+    def _seed_tour(self) -> None:
+        """Per-chat tour subscription is explicit; only the main chat starts enabled."""
+        chat_id = self.cfg.target_chat_id
+        if chat_id and not self.storage.tour_has_chat(chat_id):
+            self.storage.tour_subscribe(chat_id, self.cfg.tour_default_mode)
 
     def chat_ids(self) -> list[int]:
         ids = self.storage.chats()
@@ -413,6 +423,94 @@ class App:
             )
 
 
+    # ---------- The Neighbourhood tour ----------
+    def tour_keyboard(self, event: TourEvent) -> InlineKeyboardMarkup:
+        buttons: list[InlineKeyboardButton] = []
+        if event.ticket_url:
+            label = "🎟 Купить билет" if event.status == "available" else "⏳ Лист ожидания"
+            buttons.append(InlineKeyboardButton(text=label, url=event.ticket_url))
+        if event.vip_url and event.vip_button:
+            buttons.append(InlineKeyboardButton(text=f"💎 {event.vip_button}", url=event.vip_url))
+        buttons.append(InlineKeyboardButton(text="📄 Официальный тур", url=SITE_URL))
+        rows = [buttons[:2], buttons[2:4]]
+        rows.append([
+            InlineKeyboardButton(text="🇰🇿 Только Казахстан", callback_data="tourmode:kz"),
+            InlineKeyboardButton(text="🌍 Все даты", callback_data="tourmode:all"),
+        ])
+        rows.append([InlineKeyboardButton(text="🔕 Отписаться от тура", callback_data="tourmode:off")])
+        return InlineKeyboardMarkup(inline_keyboard=[r for r in rows if r])
+
+    async def send_tour_event(self, chat_id: int, event: TourEvent, reason: str = "") -> bool:
+        return await self.sender.send_text(
+            chat_id, render_tour_event(event, reason), self.tour_keyboard(event)
+        )
+
+    async def send_tour_list(self, chat_id: int, kz_only: bool = False,
+                             events: list[TourEvent] | None = None) -> None:
+        if events is None:
+            async with aiohttp.ClientSession() as http:
+                events = await self.tour.collect(http)
+        await self.sender.send_text(chat_id, render_tour_list(events, kz_only=kz_only))
+
+    async def scan_tour(self, announce: bool = True) -> list[TourEvent]:
+        """Independent poll: new dates, new shows in KZ and ticket status changes."""
+        async with self.tour_lock:
+            async with aiohttp.ClientSession() as http:
+                events = await self.tour.collect(http)
+
+            first_run = self.storage.tour_count() == 0
+            today = datetime.now(MSK).date()
+            alerts: list[tuple[TourEvent, str]] = []
+            for event in events:
+                if event.date and event.date < today:
+                    continue
+                old = self.storage.tour_state(event.event_id)
+                state = self.storage.tour_check(event.as_row())
+                if not announce or state == "same" or first_run:
+                    continue
+
+                if state == "new":
+                    reason = ("🆕 Новый концерт в Казахстане" if event.is_kz
+                              else "🆕 Новая дата тура")
+                elif old and old["status"] != event.status:
+                    if event.status == "available":
+                        reason = "🎟 Открылась продажа билетов!"
+                    elif event.status == "waitlist":
+                        reason = "⏳ Билеты закончились — открыт лист ожидания"
+                    else:
+                        reason = f"🔔 Статус изменился: {event.status_label}"
+                else:
+                    reason = "♻️ Обновились детали концерта"
+                alerts.append((event, reason))
+
+            if first_run and announce:
+                kz = sum(1 for e in events if e.is_kz and (not e.date or e.date >= today))
+                summary = (
+                    "🎸 <b>Включил отдельное слежение за туром The Neighbourhood</b>\n"
+                    f"• Даты в Казахстане: {kz}\n• Всего дат: {len(events)}\n"
+                    "Буду мгновенно писать о новых концертах и появлении билетов.\n"
+                    "Настроить подписку: /tour sub, /tour subkz, /tour unsub"
+                )
+                for chat_id, _ in self.storage.tour_subscribers():
+                    await self.sender.send_text(chat_id, summary, InlineKeyboardMarkup(
+                        inline_keyboard=[[
+                            InlineKeyboardButton(text="🇰🇿 Только Казахстан", callback_data="tourmode:kz"),
+                            InlineKeyboardButton(text="🌍 Все даты", callback_data="tourmode:all"),
+                        ], [InlineKeyboardButton(text="🔕 Отписаться", callback_data="tourmode:off")]]
+                    ))
+
+            for event, reason in alerts:
+                for chat_id, mode in self.storage.tour_subscribers():
+                    if mode == "kz" and not event.is_kz:
+                        continue
+                    await self.send_tour_event(chat_id, event, reason)
+                log.info("Тур: %s — %s (%s)", event.date_label, event.place, reason)
+
+            if announce and not first_run and not alerts:
+                log.debug("Тур: изменений нет (%s дат)", len(events))
+            return events
+
+
 # ---------- Telegram handlers ----------
 @dp.message(Command("start"))
 async def cmd_start(message: Message) -> None:
@@ -435,6 +533,51 @@ async def cmd_connect(message: Message) -> None:
 @dp.message(Command("help"))
 async def cmd_help(message: Message) -> None:
     await message.answer(HELP)
+
+
+@dp.message(Command("tour"))
+async def cmd_tour(message: Message, command: CommandObject) -> None:
+    app: App = dp["app"]
+    arg = (command.args or "").strip().lower()
+    chat_id = message.chat.id
+
+    if arg in {"sub", "on", "all"}:
+        app.storage.add_chat(chat_id, message.chat.title or "")
+        app.storage.tour_subscribe(chat_id, "all")
+        await message.answer("🌍 Подписал на все даты тура The Neighbourhood — "
+                             "пришлю новые концерты и открытие продажи билетов.")
+        return
+    if arg in {"subkz", "kzsub", "kazakhstan"}:
+        app.storage.add_chat(chat_id, message.chat.title or "")
+        app.storage.tour_subscribe(chat_id, "kz")
+        await message.answer("🇰🇿 Подписал только на концерты в Казахстане. "
+                             "Остальные даты можно посмотреть командой /tour.")
+        return
+    if arg in {"unsub", "off"}:
+        app.storage.tour_subscribe(chat_id, "off")
+        await message.answer("🔕 Отписал от алертов по туру. Вернуть: /tour sub")
+        return
+
+    kz_only = arg in {"kz", "kaz", "казахстан"}
+    await message.answer("Собираю даты тура…")
+    try:
+        await app.send_tour_list(chat_id, kz_only=kz_only)
+    except Exception as exc:
+        log.warning("Не получили даты тура: %s", exc)
+        await message.answer("Не удалось получить даты тура. Попробую ещё раз при следующем опросе.")
+
+
+@dp.callback_query(F.data.startswith("tourmode:"))
+async def on_tour_mode(call: CallbackQuery) -> None:
+    app: App = dp["app"]
+    mode = (call.data or "").split(":", 1)[1]
+    app.storage.tour_subscribe(call.message.chat.id, mode)
+    labels = {
+        "all": "🌍 Все даты тура",
+        "kz": "🇰🇿 Только Казахстан",
+        "off": "🔕 Алерты по туру выключены",
+    }
+    await call.answer(labels.get(mode, "Подписка обновлена"), show_alert=False)
 
 
 @dp.message(Command("now"))
@@ -470,7 +613,10 @@ async def cmd_status(message: Message) -> None:
         f"• Чатов: {stats['chats']}\n• Слов: {stats['keywords']}\n"
         f"• Опрос каждые {app.cfg.poll_minutes} мин\n"
         f"• Дайджест: {app.cfg.digest_hour:02d}:{app.cfg.digest_minute:02d}\n"
-        f"• В очереди дайджеста: {len(load_pending())}"
+        f"• В очереди дайджеста: {len(load_pending())}\n"
+        f"• Тур The Neighbourhood: {stats['tour_events']} дат, "
+        f"{stats['tour_subs']} подписчиков (опрос каждые {app.cfg.tour_poll_minutes} мин)\n"
+        f"• Подписка этого чата: {app.storage.tour_mode(message.chat.id)}"
     )
 
 
@@ -531,7 +677,8 @@ async def on_chat_member(event: ChatMemberUpdated) -> None:
         await app.bot.send_message(
             event.chat.id,
             "👋 Привет! Подключился к этой группе. Алерты и дайджест придут сюда.\n"
-            "Настроить слова: /watch",
+            "Настроить слова: /watch. Подписка на тур The Neighbourhood: /tour sub "
+            "(или /tour subkz только для Казахстана)",
         )
 
 
@@ -624,6 +771,9 @@ async def on_ignore(call: CallbackQuery) -> None:
 async def run_once(app: App) -> None:
     await app.scan()
     await app.send_digest(days=1)
+    await app.scan_tour()
+    if app.cfg.dry_run:
+        await app.send_tour_list(0)
 
 
 async def run_bot(app: App) -> None:
@@ -648,6 +798,7 @@ async def run_bot(app: App) -> None:
         BotCommand(command="del", description="Удалить слово"),
         BotCommand(command="status", description="Статус"),
         BotCommand(command="seat", description="Скрин свободных мест"),
+        BotCommand(command="tour", description="Тур The Neighbourhood"),
         BotCommand(command="help", description="Справка"),
     ])
     dp["app"] = app
@@ -658,6 +809,8 @@ async def run_bot(app: App) -> None:
     scheduler.add_job(app.send_digest, CronTrigger(
         hour=app.cfg.digest_hour, minute=app.cfg.digest_minute),
         kwargs={"days": 1}, id="digest", replace_existing=True, max_instances=1)
+    scheduler.add_job(app.scan_tour, IntervalTrigger(minutes=app.cfg.tour_poll_minutes),
+                      id="tour", replace_existing=True, max_instances=1)
     if app.cfg.self_ping_url:
         scheduler.add_job(app.ping_self, IntervalTrigger(minutes=5),
                           id="self_ping", replace_existing=True, max_instances=1)

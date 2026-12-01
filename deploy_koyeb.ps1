@@ -31,7 +31,7 @@ $deployArgs = @(
     '--regions', 'fra',
     '--wait'
 )
-foreach ($key in @('BOT_TOKEN','TARGET_CHAT_ID','POLL_MINUTES','DIGEST_HOUR','DIGEST_MINUTE','LOOKAHEAD_DAYS')) {
+foreach ($key in @('BOT_TOKEN','TARGET_CHAT_ID','POLL_MINUTES','DIGEST_HOUR','DIGEST_MINUTE','LOOKAHEAD_DAYS','TOUR_POLL_MINUTES','TOUR_DEFAULT_MODE')) {
     if ($values.ContainsKey($key)) { $deployArgs += @('--env', "$key=$($values[$key])") }
 }
 
