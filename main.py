@@ -447,16 +447,33 @@ class App:
 
     async def send_tour_list(self, chat_id: int, kz_only: bool = False,
                              events: list[TourEvent] | None = None) -> None:
+        stale = False
         if events is None:
-            async with aiohttp.ClientSession() as http:
-                events = await self.tour.collect(http)
-        await self.sender.send_text(chat_id, render_tour_list(events, kz_only=kz_only))
+            try:
+                async with aiohttp.ClientSession() as http:
+                    events = await self.tour.collect(http)
+                self.storage.save_tour_cache([e.to_dict() for e in events])
+            except Exception as exc:
+                log.warning("Тур: API не ответил, берём кеш: %s", exc)
+                events = [TourEvent.from_dict(x) for x in self.storage.load_tour_cache()]
+                stale = True
+        if not events:
+            raise RuntimeError("нет ни свежих, ни сохранённых дат тура")
+        text = render_tour_list(events, kz_only=kz_only)
+        if stale:
+            text += "\n\n<i>⚠️ Сервис тура сейчас недоступен — показаны последние сохранённые даты.</i>"
+        await self.sender.send_text(chat_id, text)
 
     async def scan_tour(self, announce: bool = True) -> list[TourEvent]:
         """Independent poll: new dates, new shows in KZ and ticket status changes."""
         async with self.tour_lock:
-            async with aiohttp.ClientSession() as http:
-                events = await self.tour.collect(http)
+            try:
+                async with aiohttp.ClientSession() as http:
+                    events = await self.tour.collect(http)
+                self.storage.save_tour_cache([e.to_dict() for e in events])
+            except Exception as exc:
+                log.warning("Тур: опрос пропущен, API недоступен: %s", exc)
+                return []
 
             first_run = self.storage.tour_count() == 0
             today = datetime.now(MSK).date()

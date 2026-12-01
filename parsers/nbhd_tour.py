@@ -6,12 +6,16 @@ from a datacenter without WebGL.
 """
 from __future__ import annotations
 
+import asyncio
 import html
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
 import aiohttp
+
+log = logging.getLogger(__name__)
 
 API_URL = (
     "https://cdn.seated.com/api/public/v1/artists/"
@@ -81,6 +85,50 @@ class TourEvent:
             "is_kz": int(self.is_kz),
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "date": self.date.isoformat() if self.date else None,
+            "date_label": self.date_label,
+            "city": self.city,
+            "country": self.country,
+            "country_code": self.country_code,
+            "venue": self.venue,
+            "info": self.info,
+            "status": self.status,
+            "button": self.button,
+            "ticket_url": self.ticket_url,
+            "vip_button": self.vip_button,
+            "vip_url": self.vip_url,
+            "exchange_url": self.exchange_url,
+            "artist": self.artist,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TourEvent":
+        raw = data.get("date")
+        try:
+            when = date.fromisoformat(raw[:10]) if raw else None
+        except (TypeError, ValueError):
+            when = None
+        return cls(
+            event_id=_text(data.get("event_id")),
+            date=when,
+            date_label=_text(data.get("date_label")),
+            city=_text(data.get("city")),
+            country=_text(data.get("country")),
+            country_code=_text(data.get("country_code")),
+            venue=_text(data.get("venue")),
+            info=_text(data.get("info")),
+            status=_text(data.get("status")) or "unknown",
+            button=_text(data.get("button")),
+            ticket_url=_text(data.get("ticket_url")),
+            vip_button=_text(data.get("vip_button")),
+            vip_url=_text(data.get("vip_url")),
+            exchange_url=_text(data.get("exchange_url")),
+            artist=_text(data.get("artist")) or ARTIST,
+        )
+
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
@@ -106,13 +154,32 @@ class TourParser:
         self.artist = artist
 
     async def collect(self, http: aiohttp.ClientSession) -> list[TourEvent]:
-        async with http.get(
-            self.api_url,
-            timeout=aiohttp.ClientTimeout(total=25),
-            headers={"Accept": "application/json"},
-        ) as resp:
-            resp.raise_for_status()
-            payload = await resp.json(content_type=None)
+        payload = None
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                async with http.get(
+                    self.api_url,
+                    timeout=aiohttp.ClientTimeout(total=25),
+                    headers={
+                        "Accept": "application/json",
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/124.0 Safari/537.36"
+                        ),
+                    },
+                ) as resp:
+                    resp.raise_for_status()
+                    payload = await resp.json(content_type=None)
+                break
+            except Exception as exc:
+                last_error = exc
+                log.warning("Тур: попытка %s/3 не удалась: %s", attempt + 1, exc)
+                if attempt < 2:
+                    await asyncio.sleep(1.0 + attempt)
+        if payload is None:
+            raise RuntimeError(f"API тура недоступен: {last_error}")
 
         rows = payload.get("data") if isinstance(payload, dict) else payload
         if not isinstance(rows, list):

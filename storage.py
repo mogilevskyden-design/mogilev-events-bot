@@ -69,6 +69,11 @@ class Storage:
                     mode TEXT NOT NULL DEFAULT 'off',
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS tour_cache (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
             """)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(seat_cache)")}
             if "seances" not in cols:
@@ -263,6 +268,28 @@ class Storage:
                 "updated_at=excluded.updated_at",
                 (chat_id, mode, datetime.now(timezone.utc).isoformat()),
             )
+
+    def save_tour_cache(self, rows: list[dict[str, Any]]) -> None:
+        with self.lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO tour_cache(id,payload,updated_at) VALUES(1,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, "
+                "updated_at=excluded.updated_at",
+                (json.dumps(rows, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
+            )
+
+    def load_tour_cache(self) -> list[dict[str, Any]]:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT payload FROM tour_cache WHERE id=1"
+            ).fetchone()
+        if not row:
+            return []
+        try:
+            data = json.loads(row["payload"])
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
 
     def tour_has_chat(self, chat_id: int) -> bool:
         with self.lock:
