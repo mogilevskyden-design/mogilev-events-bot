@@ -64,10 +64,24 @@ def acquire_single_instance() -> bool:
 
 
 def setup_logging(level: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, level, logging.INFO),
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    log_level = getattr(logging, level, logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        from logging.handlers import RotatingFileHandler
+        handlers.append(RotatingFileHandler(
+            "bot.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        ))
+    except OSError:
+        pass
+    for handler in handlers:
+        handler.setFormatter(fmt)
+    root = logging.getLogger()
+    root.setLevel(log_level)
+    root.handlers.clear()
+    root.addHandler(handlers[0])
+    for handler in handlers[1:]:
+        root.addHandler(handler)
 
 
 def card_to_dict(c: Card) -> dict:
