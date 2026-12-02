@@ -25,7 +25,7 @@ API_URL = (
 # without it (401) and rejects Accept: application/json (406).
 API_TOKEN = "60c57301-98d9-4e48-b434-ccbe18371cbe"
 SITE_URL = "https://tour.thenbhd.com/"
-ARTIST = "The Neighbourhood — Wourld Tour II"
+ARTIST = "The Neighbourhood — World Tour II"
 
 STATUS_RU = {
     "available": "🎟 Билеты доступны",
@@ -296,7 +296,7 @@ def render_tour_list(events: list[TourEvent], kz_only: bool = False,
         header = "🇰🇿 <b>The Neighbourhood — концерты в Казахстане</b>"
     else:
         shown = kz + other
-        header = "🌍 <b>The Neighbourhood — Wourld Tour II</b>"
+        header = "🌍 <b>The Neighbourhood — World Tour II</b>"
 
     if not shown:
         return header + "\n\nАктуальных дат пока нет."
@@ -310,8 +310,13 @@ def render_tour_list(events: list[TourEvent], kz_only: bool = False,
         if e.effective_status == "not_yet" and e.sale_note:
             lines.append("   🗓 старт продаж: " + html.escape(e.sale_note))
     if len(shown) > limit:
-        lines.append(f"… и ещё {len(shown) - limit} дат. Напишите /tour для полного списка.")
+        more = "/kz" if kz_only else "/tour"
+        lines.append(f"… и ещё {len(shown) - limit} дат. Напишите {more} для полного списка.")
     lines.append("")
-    lines.append("Подписка: <code>/tour sub</code> (все), <code>/tour subkz</code> (только Казахстан), "
-                 "<code>/tour unsub</code>.")
+    if kz_only:
+        lines.append("Подписка: <code>/kz sub</code> (только Казахстан), "
+                     "<code>/tour sub</code> (все даты), <code>/tour unsub</code>.")
+    else:
+        lines.append("Подписка: <code>/tour sub</code> (все), "
+                     "<code>/kz sub</code> (только Казахстан), <code>/tour unsub</code>.")
     return "\n".join(lines)

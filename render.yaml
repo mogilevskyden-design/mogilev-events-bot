@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: mogilev-events-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: TARGET_CHAT_ID
+        value: "-1005807649478"
+      - key: POLL_MINUTES
+        value: "10"
+      - key: DIGEST_HOUR
+        value: "9"
+      - key: DIGEST_MINUTE
+        value: "0"
+      - key: LOOKAHEAD_DAYS
+        value: "14"
+      - key: DB_PATH
+        value: events.db
+      - key: DRY_RUN
+        value: "false"
+      - key: ONCE
+        value: "false"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: SELF_PING_URL
+        value: https://mogilev-events-bot.onrender.com
+      - key: TOUR_POLL_MINUTES
+        value: "10"
+      - key: TOUR_DEFAULT_MODE
+        value: all
+      - key: TOUR_VERIFY_SALES
+        value: "true"
+      - key: TOUR_VERIFY_OTHERS
+        value: "false"
+      - key: TOUR_VERIFY_LIMIT
+        value: "3"

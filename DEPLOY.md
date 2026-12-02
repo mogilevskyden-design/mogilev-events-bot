@@ -66,6 +66,14 @@ cd "C:\Users\Asus\Documents\Проект по умолчанию\mogilev-events-
 
 ## Вариант 2: Render (если Koyeb не работает)
 
+В репозитории есть `render.yaml` — это Blueprint, который сам создаёт Web Service с Docker, health-check и всеми переменными. Достаточно:
+
+1. `dashboard.render.com` → Sign in with GitHub.
+2. New → **Blueprint** → выбрать репозиторий `mogilev-events-bot` → Apply.
+3. Вписать `BOT_TOKEN` (единственная переменная без значения) → Deploy.
+
+Если Blueprint недоступен, создайте сервис вручную:
+
 1. `dashboard.render.com` → Sign in with GitHub.
 2. New → **Web Service** → выбрать репозиторий `mogilev-events-bot`.
 3. Environment: **Docker**, план **Free**.
@@ -99,7 +107,7 @@ SELF_PING_URL=https://mogilev-events-bot.onrender.com
 
 **Минусы бесплатных tier у Koyeb/Render:** могут засыпать при неактивности и просыпаться с задержкой; диск часто временный, поэтому `events.db` и `pending.json` сбрасываются при redeploy (бот снова пришлёт уже отправленные события). Для alerts «первым купить билет» надёжнее Oracle.
 
-## Вариант 3: Google Cloud Run
+## Вариант 4: Google Cloud Run
 
 Можно собрать контейнер и запустить как сервис с `--min-instances 1` (иначе будет cold start). Бесплатная квота есть, но при `min-instances=1` могут пойти списания сверх квоты.
 
