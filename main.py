@@ -35,6 +35,7 @@ from models import MSK, Event
 from parsers import MdramaParser, MogilevInParser, SeatsParser, StarlightParser, TourParser
 from parsers.nbhd_tour import SITE_URL, TourEvent, render_tour_event, render_tour_list
 from parsers.seats import bookable_seances
+from parsers.ticket_status import resolve_ticket_url
 from screenshots import combine_images, grab_seat_screenshot
 from sender import Sender
 from storage import Storage
@@ -135,7 +136,7 @@ class App:
         self.mdrama = MdramaParser(max(cfg.lookahead_days, 60))
         self.seats = SeatsParser()
         self.starlight = StarlightParser()
-        self.tour = TourParser(cfg.tour_api_url, cfg.tour_artist_name)
+        self.tour = TourParser(cfg.tour_api_url, cfg.tour_artist_name, cfg.tour_api_token)
         self.seat_menus: dict[str, list[dict]] = {}
         self.scan_lock = asyncio.Lock()
         self.tour_lock = asyncio.Lock()
@@ -427,7 +428,12 @@ class App:
     def tour_keyboard(self, event: TourEvent) -> InlineKeyboardMarkup:
         buttons: list[InlineKeyboardButton] = []
         if event.ticket_url:
-            label = "🎟 Купить билет" if event.status == "available" else "⏳ Лист ожидания"
+            label = {
+                "available": "🎟 Купить билет",
+                "not_yet": "🔔 Уведомить о продаже",
+                "waitlist": "⏳ Лист ожидания",
+                "soldout": "🚫 Распродано",
+            }.get(event.effective_status, "🎟 Билеты")
             buttons.append(InlineKeyboardButton(text=label, url=event.ticket_url))
         if event.vip_url and event.vip_button:
             buttons.append(InlineKeyboardButton(text=f"💎 {event.vip_button}", url=event.vip_url))
@@ -452,6 +458,7 @@ class App:
             try:
                 async with aiohttp.ClientSession() as http:
                     events = await self.tour.collect(http)
+                await self.verify_tour_sales(events)
                 self.storage.save_tour_cache([e.to_dict() for e in events])
             except Exception as exc:
                 log.warning("Тур: API не ответил, берём кеш: %s", exc)
@@ -464,12 +471,37 @@ class App:
             text += "\n\n<i>⚠️ Сервис тура сейчас недоступен — показаны последние сохранённые даты.</i>"
         await self.sender.send_text(chat_id, text)
 
+    async def verify_tour_sales(self, events: list[TourEvent]) -> None:
+        """Seated can say 'Tickets' when sales are not actually open."""
+        if not self.cfg.tour_verify_sales:
+            return
+        today = datetime.now(MSK).date()
+        kz_or_soon = []
+        others = []
+        for event in events:
+            if event.status != "available" or event.ticket_status in {
+                "available", "not_yet", "soldout"
+            }:
+                continue
+            if event.date and event.date < today:
+                continue
+            (kz_or_soon if event.is_kz else others).append(event)
+        targets = kz_or_soon
+        if self.cfg.tour_verify_others:
+            targets = targets + others[: self.cfg.tour_verify_limit]
+        for event in targets:
+            info = await resolve_ticket_url(event.ticket_url)
+            event.ticket_status = info.get("status", "unknown")
+            event.sale_note = info.get("note", "")
+            event.ticket_final_url = info.get("final_url", "")
+
     async def scan_tour(self, announce: bool = True) -> list[TourEvent]:
         """Independent poll: new dates, new shows in KZ and ticket status changes."""
         async with self.tour_lock:
             try:
                 async with aiohttp.ClientSession() as http:
                     events = await self.tour.collect(http)
+                await self.verify_tour_sales(events)
                 self.storage.save_tour_cache([e.to_dict() for e in events])
             except Exception as exc:
                 log.warning("Тур: опрос пропущен, API недоступен: %s", exc)
@@ -489,11 +521,15 @@ class App:
                 if state == "new":
                     reason = ("🆕 Новый концерт в Казахстане" if event.is_kz
                               else "🆕 Новая дата тура")
-                elif old and old["status"] != event.status:
-                    if event.status == "available":
+                elif old and old["status"] != event.effective_status:
+                    if event.effective_status == "available":
                         reason = "🎟 Открылась продажа билетов!"
-                    elif event.status == "waitlist":
+                    elif event.effective_status == "not_yet":
+                        reason = "⏳ Продажа ещё не открыта"
+                    elif event.effective_status == "waitlist":
                         reason = "⏳ Билеты закончились — открыт лист ожидания"
+                    elif event.effective_status == "soldout":
+                        reason = "🚫 Билеты распроданы"
                     else:
                         reason = f"🔔 Статус изменился: {event.status_label}"
                 else:
@@ -788,9 +824,9 @@ async def on_ignore(call: CallbackQuery) -> None:
 async def run_once(app: App) -> None:
     await app.scan()
     await app.send_digest(days=1)
-    await app.scan_tour()
+    tour_events = await app.scan_tour()
     if app.cfg.dry_run:
-        await app.send_tour_list(0)
+        await app.send_tour_list(0, events=tour_events or None)
 
 
 async def run_bot(app: App) -> None:

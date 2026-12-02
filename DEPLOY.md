@@ -79,8 +79,12 @@ DIGEST_HOUR=9
 DIGEST_MINUTE=0
 TOUR_POLL_MINUTES=10
 TOUR_DEFAULT_MODE=all
+TOUR_VERIFY_SALES=true
+TOUR_VERIFY_OTHERS=false
 SELF_PING_URL=https://mogilev-events-bot.onrender.com
 ```
+
+`TOUR_VERIFY_SALES` открывает реальную страницу билетов (Playwright уже есть в Docker-образе) и не даёт боту соврать «билеты доступны», когда идёт только предпродажа. Казахстан проверяется всегда; `TOUR_VERIFY_OTHERS=true` добавит проверку нескольких ближайших дат в других странах.
 
 5. Create Web Service.
 
@@ -108,6 +112,8 @@ SELF_PING_URL=https://mogilev-events-bot.onrender.com
 | `POLL_MINUTES` | интервал опроса афиши Могилёва |
 | `TOUR_POLL_MINUTES` | отдельный опрос тура The Neighbourhood |
 | `TOUR_DEFAULT_MODE` | стартовая подписка основного чата: `all` / `kz` / `off` |
+| `TOUR_VERIFY_SALES` | проверять реальную страницу продажи, а не только API |
+| `TOUR_VERIFY_OTHERS`, `TOUR_VERIFY_LIMIT` | проверять ещё N ближайших дат вне Казахстана |
 | `DIGEST_HOUR`, `DIGEST_MINUTE` | время дайджеста (Минск) |
 | `LOOKAHEAD_DAYS` | глубина афиши |
 | `DRY_RUN`, `ONCE` | только для теста |

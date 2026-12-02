@@ -49,6 +49,10 @@ class Config:
         "https://cdn.seated.com/api/public/v1/artists/"
         "d2e9696e-82f9-4cc2-9007-b1456b5f15d7/tour-events"
     )
+    tour_api_token: str = "60c57301-98d9-4e48-b434-ccbe18371cbe"
+    tour_verify_sales: bool = True
+    tour_verify_others: bool = False
+    tour_verify_limit: int = 3
     tour_artist_name: str = "The Neighbourhood — Wourld Tour II"
     tour_default_mode: str = "all"
 
@@ -91,6 +95,11 @@ class Config:
                 "https://cdn.seated.com/api/public/v1/artists/"
                 "d2e9696e-82f9-4cc2-9007-b1456b5f15d7/tour-events"
             ),
+            tour_api_token=os.getenv("TOUR_API_TOKEN", "").strip() or
+                "60c57301-98d9-4e48-b434-ccbe18371cbe",
+            tour_verify_sales=_bool("TOUR_VERIFY_SALES", True),
+            tour_verify_others=_bool("TOUR_VERIFY_OTHERS", False),
+            tour_verify_limit=_int("TOUR_VERIFY_LIMIT", 3),
             tour_artist_name=os.getenv("TOUR_ARTIST_NAME", "").strip() or
                 "The Neighbourhood — Wourld Tour II",
             tour_default_mode=os.getenv("TOUR_DEFAULT_MODE", "all").strip().lower(),

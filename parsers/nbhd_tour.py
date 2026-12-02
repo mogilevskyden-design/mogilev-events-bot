@@ -21,11 +21,15 @@ API_URL = (
     "https://cdn.seated.com/api/public/v1/artists/"
     "d2e9696e-82f9-4cc2-9007-b1456b5f15d7/tour-events"
 )
+# Public token embedded in the tour site's JS bundle; CDN rejects requests
+# without it (401) and rejects Accept: application/json (406).
+API_TOKEN = "60c57301-98d9-4e48-b434-ccbe18371cbe"
 SITE_URL = "https://tour.thenbhd.com/"
 ARTIST = "The Neighbourhood — Wourld Tour II"
 
 STATUS_RU = {
     "available": "🎟 Билеты доступны",
+    "not_yet": "⏳ Продажа билетов скоро",
     "waitlist": "⏳ Лист ожидания",
     "soldout": "🚫 Распродано",
     "unknown": "❓ Статус уточняется",
@@ -49,10 +53,20 @@ class TourEvent:
     vip_url: str
     exchange_url: str
     artist: str = ARTIST
+    # Actual status from the ticket page (Seated alone can be misleading).
+    ticket_status: str = "unknown"
+    sale_note: str = ""
+    ticket_final_url: str = ""
 
     @property
     def key(self) -> str:
         return f"nbhd:{self.event_id}"
+
+    @property
+    def effective_status(self) -> str:
+        if self.ticket_status in {"not_yet", "available", "soldout"}:
+            return self.ticket_status
+        return self.status
 
     @property
     def is_kz(self) -> bool:
@@ -65,14 +79,14 @@ class TourEvent:
 
     def fingerprint(self) -> str:
         return "|".join([
-            self.date_label, self.place, self.status, self.button.lower(),
+            self.date_label, self.place, self.effective_status, self.button.lower(),
             self.ticket_url, self.vip_button.lower(), self.vip_url,
-            self.exchange_url, self.info,
+            self.exchange_url, self.info, self.sale_note.lower(),
         ])
 
     @property
     def status_label(self) -> str:
-        return STATUS_RU.get(self.status, STATUS_RU["unknown"])
+        return STATUS_RU.get(self.effective_status, STATUS_RU["unknown"])
 
     def as_row(self) -> dict[str, Any]:
         return {
@@ -80,7 +94,7 @@ class TourEvent:
             "title": self.artist,
             "date_label": self.date_label,
             "fingerprint": self.fingerprint(),
-            "status": self.status,
+            "status": self.effective_status,
             "place": self.place,
             "is_kz": int(self.is_kz),
         }
@@ -102,6 +116,9 @@ class TourEvent:
             "vip_url": self.vip_url,
             "exchange_url": self.exchange_url,
             "artist": self.artist,
+            "ticket_status": self.ticket_status,
+            "sale_note": self.sale_note,
+            "ticket_final_url": self.ticket_final_url,
         }
 
     @classmethod
@@ -127,6 +144,9 @@ class TourEvent:
             vip_url=_text(data.get("vip_url")),
             exchange_url=_text(data.get("exchange_url")),
             artist=_text(data.get("artist")) or ARTIST,
+            ticket_status=_text(data.get("ticket_status")) or "unknown",
+            sale_note=_text(data.get("sale_note")),
+            ticket_final_url=_text(data.get("ticket_final_url")),
         )
 
 
@@ -149,9 +169,11 @@ def _status(attrs: dict[str, Any]) -> str:
 class TourParser:
     """Fetch and normalise The Neighbourhood tour dates."""
 
-    def __init__(self, api_url: str = API_URL, artist: str = ARTIST):
+    def __init__(self, api_url: str = API_URL, artist: str = ARTIST,
+                 token: str = API_TOKEN):
         self.api_url = api_url
         self.artist = artist
+        self.token = token or API_TOKEN
 
     async def collect(self, http: aiohttp.ClientSession) -> list[TourEvent]:
         payload = None
@@ -162,7 +184,11 @@ class TourParser:
                     self.api_url,
                     timeout=aiohttp.ClientTimeout(total=25),
                     headers={
-                        "Accept": "application/json",
+                        "Accept": "application/vnd.api+json",
+                        "Content-Type": "application/vnd.api+json",
+                        "Authorization": self.token,
+                        "Origin": "https://tour.thenbhd.com",
+                        "Referer": "https://tour.thenbhd.com/",
                         "User-Agent": (
                             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -234,16 +260,22 @@ def render_tour_event(event: TourEvent, reason: str = "") -> str:
     ]
     if event.is_kz:
         lines.append("🇰🇿 <b>Казахстан — приоритетный концерт</b>")
+    if event.effective_status == "not_yet" and event.sale_note:
+        lines.append("🗓 <b>Старт продаж:</b> " + html.escape(event.sale_note))
     if event.info:
         lines.append("📝 " + html.escape(event.info))
     if reason:
         lines.append("🔔 " + html.escape(reason))
 
     links = []
-    if event.ticket_url and event.status != "waitlist":
-        links.append(f'<a href="{html.escape(event.ticket_url)}">🎟 Купить билет</a>')
-    elif event.ticket_url:
-        links.append(f'<a href="{html.escape(event.ticket_url)}">⏳ Лист ожидания</a>')
+    if event.ticket_url:
+        label = {
+            "available": "🎟 Купить билет",
+            "not_yet": "🔔 Уведомить о продаже",
+            "waitlist": "⏳ Лист ожидания",
+            "soldout": "🚫 Распродано",
+        }.get(event.effective_status, "🎟 Билеты")
+        links.append(f'<a href="{html.escape(event.ticket_url)}">{label}</a>')
     if event.vip_url and event.vip_button:
         links.append(f'<a href="{html.escape(event.vip_url)}">💎 {html.escape(event.vip_button)}</a>')
     if event.exchange_url:
@@ -275,6 +307,8 @@ def render_tour_list(events: list[TourEvent], kz_only: bool = False,
         lines.append(
             f"{icon} <b>{html.escape(e.date_label)}</b> · {html.escape(e.place)} · {e.status_label}"
         )
+        if e.effective_status == "not_yet" and e.sale_note:
+            lines.append("   🗓 старт продаж: " + html.escape(e.sale_note))
     if len(shown) > limit:
         lines.append(f"… и ещё {len(shown) - limit} дат. Напишите /tour для полного списка.")
     lines.append("")
