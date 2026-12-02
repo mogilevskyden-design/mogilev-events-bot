@@ -463,6 +463,13 @@ class App:
             except Exception as exc:
                 log.warning("Тур: API не ответил, берём кеш: %s", exc)
                 events = [TourEvent.from_dict(x) for x in self.storage.load_tour_cache()]
+                for event in events:
+                    # Old cache may predate the real sale-page check; never
+                    # claim "tickets available" for Kazakhstan without it.
+                    if event.is_kz and event.ticket_status not in {
+                        "available", "not_yet", "soldout"
+                    }:
+                        event.status = "unknown"
                 stale = True
         if not events:
             raise RuntimeError("нет ни свежих, ни сохранённых дат тура")
@@ -618,6 +625,39 @@ async def cmd_tour(message: Message, command: CommandObject) -> None:
     except Exception as exc:
         log.warning("Не получили даты тура: %s", exc)
         await message.answer("Не удалось получить даты тура. Попробую ещё раз при следующем опросе.")
+
+
+@dp.message(Command("kz"))
+@dp.message(Command("kazakhstan"))
+async def cmd_kz(message: Message, command: CommandObject) -> None:
+    """Dedicated Kazakhstan shortcut: /kz, /kz sub, /kz unsub."""
+    app: App = dp["app"]
+    arg = (command.args or "").strip().lower()
+    chat_id = message.chat.id
+
+    if arg in {"sub", "on", "follow", "watch"}:
+        app.storage.add_chat(chat_id, message.chat.title or "")
+        app.storage.tour_subscribe(chat_id, "kz")
+        await message.answer(
+            "🇰🇿 Включил слежение только за Казахстаном.\n"
+            "Пришлю новую дату, старт продаж и появление билетов. "
+            "Отключить: /kz unsub"
+        )
+        return
+    if arg in {"unsub", "off", "stop"}:
+        app.storage.tour_subscribe(chat_id, "off")
+        await message.answer("🔕 Отключил алерты по туру. Вернуть: /kz sub")
+        return
+
+    await message.answer("Собираю даты The Neighbourhood в Казахстане…")
+    try:
+        await app.send_tour_list(chat_id, kz_only=True)
+    except Exception as exc:
+        log.warning("Не получили даты тура по Казахстану: %s", exc)
+        await message.answer(
+            "Не удалось получить даты по Казахстану. "
+            "Повторю при следующем опросе."
+        )
 
 
 @dp.callback_query(F.data.startswith("tourmode:"))
@@ -852,6 +892,7 @@ async def run_bot(app: App) -> None:
         BotCommand(command="status", description="Статус"),
         BotCommand(command="seat", description="Скрин свободных мест"),
         BotCommand(command="tour", description="Тур The Neighbourhood"),
+        BotCommand(command="kz", description="Казахстан: даты и билеты"),
         BotCommand(command="help", description="Справка"),
     ])
     dp["app"] = app
