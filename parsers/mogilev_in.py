@@ -262,7 +262,6 @@ class MogilevInParser:
 
     @staticmethod
     def _guess_ticket_url(title: str, sessions: list[Session]) -> str | None:
-        text = " ".join([title, *(s.venue for s in sessions)]).lower()
-        if "драмтеатр" in text or "драматическ" in text:
-            return "http://kinoteatr.megamag.by/index.php?cPath=198213"
+        # A generic theatre catalogue page is not a purchase link.  Real
+        # theatre tickets are attached from the Megamag seat map by title.
         return None

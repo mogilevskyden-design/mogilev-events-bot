@@ -1,36 +1,42 @@
-"""Early alerts from the official Mogilev Drama Theatre (WordPress REST API).
+"""Official Mogilev Drama Theatre schedule, posters and hall names.
 
-The public calendar is rendered by JS, but announcements ("гастроли", "премьеры")
-are exposed as regular REST posts with dates in the text.  This parser picks them
-up weeks before they reach the city agenda — exactly what is needed to be first.
+The calendar page embeds the full schedule as JSON inside
+``var EventsSchedule_N = {...}``.  That JSON is far more reliable than the old
+WP REST endpoint (which times out) and gives exact dates, times, halls, posters
+and permalinks.  A separate repertoire page supplies posters for productions
+whose dates come from the Megamag seat list.
 """
 from __future__ import annotations
 
 import asyncio
 import html as html_mod
+import json
 import logging
 import re
 from datetime import date, datetime, timedelta
-from urllib.parse import urljoin
 
 import aiohttp
 from bs4 import BeautifulSoup
 
 from models import MSK, Event, Session
 from .mogilev_in import MONTHS
+from .seats import title_words
 
 log = logging.getLogger(__name__)
 
 BASE = "https://mdrama.by"
-API = f"{BASE}/wp-json/wp/v2"
-TICKET_URL = "http://kinoteatr.megamag.by/index.php?cPath=198213"
+CALENDAR = f"{BASE}/calendar/"
+REPERTOIRE = f"{BASE}/repertuar/"
 VENUE = "Могилёвский драмтеатр"
 
-DATE_RE = re.compile(
-    r"(?P<day>\d{1,2})\s+(?P<month>[а-яё]+)(?:\s+(?P<year>\d{4}))?"
-    r"(?:[^\d]{0,12}(?P<time>\d{1,2}[.:]\d{2}))?",
-    re.I,
-)
+SCHEDULE_RE = re.compile(r"var EventsSchedule_\d+\s*=\s*(\{.*?\});\s*\n", re.S)
+AGE_RE = re.compile(r"\s*\d{1,2}\+$")
+
+
+def clean_title(title: str) -> str:
+    """Drop the age marker ("16+") and tidy whitespace from a list title."""
+    title = re.sub(r"\s+", " ", title or "").strip()
+    return AGE_RE.sub("", title).strip()
 
 
 class MdramaParser:
@@ -42,158 +48,181 @@ class MdramaParser:
 
     def __init__(self, lookahead_days: int = 60):
         self.lookahead_days = lookahead_days
+        self.posters: dict[str, str] = {}
 
-    async def collect(self, session: aiohttp.ClientSession) -> list[Event]:
-        params = {
-            "per_page": 50,
-            "orderby": "modified",
-            "order": "desc",
-            "_embed": 1,
-        }
-        try:
-            async with session.get(
-                f"{API}/class", params=params, headers=self.headers,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as r:
-                r.raise_for_status()
-                posts = await r.json(content_type=None)
-        except Exception as exc:
-            log.warning("mdrama.by недоступен: %s", exc)
-            return []
-
-        posts = posts if isinstance(posts, list) else []
-        images = await asyncio.gather(
-            *(self._post_image(session, post) for post in posts),
-            return_exceptions=True,
-        )
-
-        out: list[Event] = []
-        for post, image in zip(posts, images):
-            if isinstance(image, Exception):
-                image = None
-            event = self._parse_post(post, image)
-            if event and event.sessions:
-                out.append(event)
-
-        log.info("mdrama.by: собрано %s анонсов", len(out))
-        return out
-
-    async def _post_image(self, session: aiohttp.ClientSession, post: dict) -> str | None:
-        """The event page carries the real poster in img.wcs-single__image."""
-        link = post.get("link")
-        if link:
+    async def _get(self, session: aiohttp.ClientSession, url: str) -> str:
+        last: Exception | None = None
+        for attempt in range(3):
             try:
                 async with session.get(
-                    link, headers=self.headers, timeout=aiohttp.ClientTimeout(total=20)
+                    url, headers=self.headers,
+                    timeout=aiohttp.ClientTimeout(total=30),
                 ) as r:
                     r.raise_for_status()
-                    soup = BeautifulSoup(await r.text(encoding="utf-8", errors="replace"), "html.parser")
-                    poster = soup.select_one("img.wcs-single__image")
-                    if poster and poster.get("src"):
-                        return urljoin(link, poster["src"])
+                    return await r.text(encoding="utf-8", errors="replace")
             except Exception as exc:
-                log.debug("Не нашли постер на странице %s: %s", link, exc)
+                last = exc
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+        log.warning("mdrama.by недоступен (%s): %s", url, last)
+        return ""
 
-        """Fallback: gallery attachments."""
-        raw = post.get("content", {}).get("rendered", "")
-        ids = re.search(r"images=[^\d]*([\d,]+)", raw)
-        params = {"parent": post["id"], "per_page": 4} if not ids else {
-            "include": ids.group(1), "per_page": 4,
-        }
-        try:
-            async with session.get(
-                f"{API}/media", params=params, headers=self.headers,
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as r:
-                r.raise_for_status()
-                media = await r.json(content_type=None)
-        except Exception as exc:
-            log.debug("Не получили фото для %s: %s", post.get("id"), exc)
-            return None
-        for item in media if isinstance(media, list) else []:
-            if item.get("media_type") != "image":
-                continue
-            sizes = item.get("media_details", {}).get("sizes", {})
-            for key in ("large", "medium_large", "medium"):
-                url = sizes.get(key, {}).get("source_url")
-                if url:
-                    return url
-            if item.get("source_url"):
-                return item["source_url"]
-        return None
+    async def collect(self, session: aiohttp.ClientSession) -> list[Event]:
+        calendar_text, repertoire_text = await asyncio.gather(
+            self._get(session, CALENDAR),
+            self._get(session, REPERTOIRE),
+        )
+        if repertoire_text:
+            self.posters = self._posters_from_html(repertoire_text)
+        if not calendar_text:
+            return []
 
-    def _parse_post(self, post: dict, image_url: str | None = None) -> Event | None:
-        title = html_mod.unescape(
-            BeautifulSoup(post.get("title", {}).get("rendered", ""), "html.parser").get_text(" ", strip=True)
-        )
-        raw_content = post.get("content", {}).get("rendered", "")
-        text = html_mod.unescape(
-            BeautifulSoup(raw_content, "html.parser").get_text(" ", strip=True)
-        )
-        if not title:
-            return None
+        data = self._schedule(calendar_text)
+        if not isinstance(data, dict):
+            log.warning("mdrama.by: не нашли расписание в календаре")
+            return []
+
+        feed = data.get("feed")
+        if not isinstance(feed, list):
+            return []
 
         today = datetime.now(MSK).date()
-        sessions: list[Session] = []
-        for match in DATE_RE.finditer(text):
-            day = int(match.group("day"))
-            month_name = match.group("month").lower().replace("ё", "е")
-            months = [m.replace("ё", "е") for m in MONTHS]
-            if month_name not in months:
+        limit = today + timedelta(days=self.lookahead_days)
+        groups: dict[tuple[str, str], list[tuple[datetime, dict]]] = {}
+        for item in feed:
+            if not isinstance(item, dict) or not item.get("visible", True):
                 continue
-            month = months.index(month_name)
-            year = int(match.group("year")) if match.group("year") else today.year
-            if month < today.month - 6:
-                year += 1
-            try:
-                d = date(year, month, day)
-            except ValueError:
+            title = clean_title(BeautifulSoup(
+                str(item.get("title") or ""), "html.parser").get_text(" ", strip=True))
+            start = self._start(item.get("start"))
+            if not title or start is None:
                 continue
-            if not (today <= d <= today + timedelta(days=self.lookahead_days)):
+            day = start.date()
+            if not (today <= day <= limit):
                 continue
+            room = self._room(item)
+            groups.setdefault((title.lower(), room), []).append((start, item))
 
-            time_value = ""
-            if match.group("time"):
-                time_value = match.group("time").replace(".", ":")
-                if len(time_value) == 4:
-                    time_value = "0" + time_value
+        out: list[Event] = []
+        for (_key, room), items in groups.items():
+            first = items[0][1]
+            title = clean_title(BeautifulSoup(
+                str(first.get("title") or ""), "html.parser").get_text(" ", strip=True))
+            sessions_by_day: dict[date, Session] = {}
+            for start, _item in items:
+                day = start.date()
+                session = sessions_by_day.get(day)
+                if session is None:
+                    session = Session(
+                        date_label=f"{day.day} {MONTHS[day.month]}",
+                        date=day,
+                        venue=f"Драмтеатр · {room}" if room else VENUE,
+                    )
+                    sessions_by_day[day] = session
+                hhmm = start.strftime("%H:%M")
+                if hhmm not in session.times:
+                    session.times.append(hhmm)
 
-            existing = next((s for s in sessions if s.date == d), None)
-            if existing is None:
-                existing = Session(date_label=f"{d.day} {MONTHS[d.month]}", date=d, venue=VENUE)
-                sessions.append(existing)
-            if time_value and time_value not in existing.times:
-                existing.times.append(time_value)
+            sessions = sorted(sessions_by_day.values(), key=lambda s: s.date or date.max)
+            for session in sessions:
+                session.times.sort()
 
-        if not sessions:
+            description = self._excerpt(first)
+            price = self._price(description)
+            for session in sessions:
+                session.price = price
+
+            image = first.get("thumbnail") or self.poster_for(title)
+            link = first.get("permalink") or f"{BASE}/calendar/"
+            out.append(Event(
+                source=self.name,
+                event_id=str(first.get("id") or re.sub(r"\W+", "_", title)[:40]),
+                title=title,
+                category="🎭 Спектакли",
+                url=link,
+                image_url=image,
+                sessions=sessions,
+                description=description[:1500],
+                ticket_url=None,
+            ))
+
+        log.info("mdrama.by: собрано %s спектаклей, %s постеров",
+                 len(out), len(self.posters))
+        return out
+
+    @staticmethod
+    def _schedule(text: str) -> dict | None:
+        match = SCHEDULE_RE.search(text)
+        if not match:
+            return None
+        try:
+            data = json.loads(match.group(1))
+        except Exception as exc:
+            log.warning("mdrama.by: битое расписание: %s", exc)
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _start(value) -> datetime | None:
+        if not value:
+            return None
+        try:
+            # The calendar stores local wall time with a +00:00 offset.  Keep the
+            # time as-is (18:30 show stays 18:30) instead of shifting a timezone.
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
             return None
 
-        if not image_url:
-            img_match = re.search(r"https?://[^\"'\s>]+\.(?:jpg|jpeg|png|webp)", raw_content, re.I)
-            if img_match:
-                image_url = img_match.group(0)
-        if not image_url:
-            embedded = post.get("_embedded", {}).get("wp:featuredmedia", [])
-            if embedded and embedded[0].get("source_url"):
-                image_url = embedded[0]["source_url"]
+    @staticmethod
+    def _room(item: dict) -> str:
+        rooms = (item.get("terms") or {}).get("wcs_room") or []
+        if rooms and isinstance(rooms[0], dict):
+            return str(rooms[0].get("name") or "").strip()
+        return ""
 
-        price = self._price(text)
-        for s in sessions:
-            if not s.price:
-                s.price = price
+    @staticmethod
+    def _excerpt(item: dict) -> str:
+        raw = item.get("excerpt") or ""
+        text = BeautifulSoup(str(raw), "html.parser").get_text(" ", strip=True)
+        return re.sub(r"\s+", " ", html_mod.unescape(text)).strip()
 
-        link = post.get("link") or f"{BASE}/calendar/"
-        return Event(
-            source=self.name,
-            event_id=str(post.get("id", re.sub(r"\W+", "_", title)[:40])),
-            title=title,
-            category="🎭 Спектакли",
-            url=link,
-            image_url=image_url,
-            sessions=sessions,
-            description=text[:1500],
-            ticket_url=TICKET_URL,
-        )
+    def _posters_from_html(self, text: str) -> dict[str, str]:
+        posters: dict[str, str] = {}
+        soup = BeautifulSoup(text, "html.parser")
+        for img in soup.find_all("img"):
+            alt = (img.get("alt") or "").strip()
+            src = img.get("src") or ""
+            if not alt or "wp-content/uploads" not in src:
+                continue
+            low = alt.lower()
+            if any(bad in low for bad in ("logo", "иконка", "герб", "modt")):
+                continue
+            key = re.sub(r"[^\w\s\-.,!?]+", "", alt).strip()
+            if len(key) < 3:
+                continue
+            posters.setdefault(key, src)
+        return posters
+
+    def poster_for(self, title: str) -> str | None:
+        """Best repertoire poster for a title (used for Megamag-only dates)."""
+        words = title_words(title)
+        if not words:
+            key = re.sub(r"[^\w\s\-.,!?]+", "", title).strip().lower()
+            for name, url in self.posters.items():
+                if name.lower() == key:
+                    return url
+            return None
+        best: tuple[int, str] | None = None
+        for name, url in self.posters.items():
+            common = words & title_words(name)
+            if not common:
+                continue
+            score = len(common) * 10 + max(map(len, common))
+            if score < 15:
+                continue
+            if best is None or score > best[0]:
+                best = (score, url)
+        return best[1] if best else None
 
     @staticmethod
     def _price(text: str) -> str:

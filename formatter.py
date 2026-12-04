@@ -68,6 +68,12 @@ def build_cards(event: Event, hot: bool, hits: list[str], status: str) -> list[C
         label = s.date_label or "даты уточняются"
         groups.setdefault(label, []).append(s)
 
+    seance_by_date: dict[str, dict] = {}
+    for seat in event.seances or []:
+        iso = seat.get("iso")
+        if iso and iso not in seance_by_date:
+            seance_by_date[iso] = seat
+
     cards: list[Card] = []
     for label, sessions in groups.items():
         lines: list[str] = []
@@ -80,6 +86,13 @@ def build_cards(event: Event, hot: bool, hits: list[str], status: str) -> list[C
                 prices.append(html.escape(s.price))
         if len(lines) > 6:
             lines = lines[:6] + [f"… и ещё {len(lines) - 6} площадок"]
+
+        # For the theatre, each card gets the booking widget of that exact date.
+        ticket_url = event.ticket_url
+        seat = seance_by_date.get(sessions[0].date.isoformat()) if sessions[0].date else None
+        if seat and seat.get("url") and event.category.startswith("🎭"):
+            ticket_url = seat["url"]
+
         cards.append(Card(
             key=event.key,
             date_label=label,
@@ -88,7 +101,7 @@ def build_cards(event: Event, hot: bool, hits: list[str], status: str) -> list[C
             category=event.category,
             lines=lines,
             prices=prices,
-            ticket_url=event.ticket_url,
+            ticket_url=ticket_url,
             url=event.url,
             image_url=event.image_url,
             hot=hot,

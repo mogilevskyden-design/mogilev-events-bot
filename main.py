@@ -31,12 +31,13 @@ from aiogram.types import (
 from config import Config
 from filters import detect_status, match_keywords
 from formatter import HELP, Card, build_cards, render_card, render_digest, render_watchlist
-from models import MSK, Event
+from models import MSK, Event, Session
 from parsers import MdramaParser, MogilevInParser, SeatsParser, StarlightParser, TourParser
+from parsers.mogilev_in import MONTHS
 from parsers.nbhd_tour import SITE_URL, TourEvent, render_tour_event, render_tour_list
-from parsers.seats import bookable_seances
+from parsers.seats import bookable_seances, parse_seance_date
 from parsers.ticket_status import resolve_ticket_url
-from screenshots import combine_images, grab_seat_screenshot
+from screenshots import grab_seat_screenshot
 from sender import Sender
 from storage import Storage
 
@@ -209,8 +210,7 @@ class App:
                 by_key[e.key] = e
                 continue
             for s in e.sessions:
-                if s not in base.sessions:
-                    base.sessions.append(s)
+                self._merge_session(base.sessions, s)
             if not base.image_url and e.image_url:
                 base.image_url = e.image_url
             if not base.ticket_url and e.ticket_url:
@@ -219,18 +219,26 @@ class App:
         merged = list(by_key.values())
         city_events = [e for e in merged if e.source == "mogilev.in"]
         for ann in [e for e in merged if e.source == "mdrama.by"]:
-            ann_words = title_words(ann.title)
+            # The theatre announcement is merged only into a city event that
+            # actually plays in the drama theatre.  Otherwise an ice show
+            # named "Аладдин" swallows the theatre performance of the same name.
             twin = None
+            best_score = 0
+            ann_words = title_words(ann.title)
             if ann_words:
                 for c in city_events:
                     common = ann_words & title_words(c.title)
-                    if len(common) >= 2 or (common and max(map(len, common)) >= 5):
+                    if not (len(common) >= 2 or (common and max(map(len, common)) >= 5)):
+                        continue
+                    if not self._plays_in_theatre(c):
+                        continue
+                    score = len(common) * 10 + max(map(len, common))
+                    if score > best_score:
+                        best_score = score
                         twin = c
-                        break
             if twin is not None:
                 for s in ann.sessions:
-                    if s not in twin.sessions:
-                        twin.sessions.append(s)
+                    self._merge_session(twin.sessions, s)
                 if not twin.image_url and ann.image_url:
                     twin.image_url = ann.image_url
                 if not twin.ticket_url and ann.ticket_url:
@@ -239,18 +247,160 @@ class App:
                     twin.description = ann.description
                 merged.remove(ann)
 
+        # Theatre: attach the real Megamag booking widget (seat selection ->
+        # order.php), not the old seance.php wrapper or the theatre home page.
+        matched_keys: set[str] = set()
         for event in merged:
-            if not event.image_url:
-                event.image_url = GENERIC_POSTER
-            matched = SeatsParser.match(event.title, seat_map)
+            is_theatre = event.source == "mdrama.by" or (
+                event.category.startswith("🎭") and self._plays_in_theatre(event)
+            )
+            entry = SeatsParser.match_entry(event.title, seat_map) if is_theatre else None
+            matched = entry[1] if entry else None
             if not matched and event.category.startswith("🎬"):
                 matched = StarlightParser.match(event.title, star_map)
             if matched:
+                if entry:
+                    matched_keys.add(entry[0])
                 available = bookable_seances(matched)
                 event.seances = available or matched
                 if available:
                     event.seat_url = available[0]["url"]
+                    if entry:
+                        # The seat list is the authority on dates and start
+                        # times: it also has January shows the calendar lacks.
+                        event.sessions = self._sessions_from_seances(
+                            available, event.sessions
+                        )
+                        current = (event.ticket_url or "").lower()
+                        if not current or ("megamag.by" in current and "widget" not in current):
+                            event.ticket_url = event.seat_url
+            if not event.image_url:
+                event.image_url = GENERIC_POSTER
+
+        # Performances that are on sale but not yet in any city/theatre feed
+        # (e.g. January dates) still deserve a card with a real ticket link.
+        for name, links in seat_map.items():
+            if name in matched_keys or not links:
+                continue
+            extra = self._event_from_seat_list(name, links)
+            if extra is not None:
+                merged.append(extra)
+
         return merged
+
+    @staticmethod
+    def _plays_in_theatre(event: Event) -> bool:
+        venues = [(s.venue or "").lower() for s in event.sessions]
+        if any("драмтеатр" in venue for venue in venues):
+            return True
+        # No venue information yet (some city listings) — allow a title match.
+        return not any(venue for venue in venues)
+
+    @staticmethod
+    def _merge_session(target: list[Session], new: Session) -> None:
+        """Merge sessions of the same date instead of duplicating them."""
+        for current in target:
+            if current.date and new.date and current.date == new.date:
+                for value in new.times:
+                    if value and value not in current.times:
+                        current.times.append(value)
+                current.times.sort()
+                current_venue = (current.venue or "").lower()
+                if new.venue and (
+                    not current_venue
+                    or ("·" in new.venue and "·" not in current_venue)
+                    or (
+                        "драмтеатр" in new.venue.lower()
+                        and "драмтеатр" not in current_venue
+                    )
+                ):
+                    current.venue = new.venue
+                if not current.price and new.price:
+                    current.price = new.price
+                if not current.note and new.note:
+                    current.note = new.note
+                return
+        target.append(new)
+
+    @classmethod
+    def _sessions_from_seances(
+        cls, seances: list[dict], existing: list[Session]
+    ) -> list[Session]:
+        """Rebuild the schedule from the booking list, keeping room and price."""
+        by_day: dict[date, Session] = {}
+        for session in existing:
+            if session.date is None:
+                continue
+            day = session.date
+            by_day[day] = Session(
+                date_label=f"{day.day} {MONTHS[day.month]}",
+                date=day,
+                venue=session.venue,
+                price=session.price,
+            )
+        for link in seances:
+            iso = link.get("iso")
+            if not iso:
+                continue
+            try:
+                day = date.fromisoformat(iso)
+            except ValueError:
+                continue
+            session = by_day.get(day)
+            if session is None:
+                session = Session(
+                    date_label=f"{day.day} {MONTHS[day.month]}",
+                    date=day,
+                    venue="Могилёвский драмтеатр",
+                )
+                by_day[day] = session
+            value = (link.get("time") or "").strip()
+            if value and value not in session.times:
+                session.times.append(value)
+        sessions = sorted(by_day.values(), key=lambda s: s.date or date.max)
+        for session in sessions:
+            session.times.sort()
+        return sessions
+
+    def _event_from_seat_list(self, name: str, links: list[dict]) -> Event | None:
+        available = bookable_seances(links)
+        if not available:
+            return None
+        title = re.sub(r"\s*\d{1,2}\+$", "", re.sub(r"\s+", " ", name)).strip()
+        by_day: dict[date, Session] = {}
+        for link in available:
+            day = parse_seance_date(link.get("date", ""))
+            if day is None:
+                continue
+            session = by_day.get(day)
+            if session is None:
+                session = Session(
+                    date_label=f"{day.day} {MONTHS[day.month]}",
+                    date=day,
+                    venue="Могилёвский драмтеатр",
+                )
+                by_day[day] = session
+            time_value = (link.get("time") or "").strip()
+            if time_value and time_value not in session.times:
+                session.times.append(time_value)
+        if not by_day:
+            return None
+        sessions = sorted(by_day.values(), key=lambda s: s.date or date.max)
+        for session in sessions:
+            session.times.sort()
+        ticket = available[0]["url"]
+        return Event(
+            source="megamag.by",
+            event_id=re.sub(r"\W+", "-", title.lower()).strip("-")[:60],
+            title=title,
+            category="🎭 Спектакли",
+            url=ticket,
+            image_url=self.mdrama.poster_for(title) or GENERIC_POSTER,
+            sessions=sessions,
+            ticket_url=ticket,
+            seat_url=ticket,
+            seances=available,
+        )
 
     async def enrich_for(self, http: aiohttp.ClientSession, events: list[Event]) -> None:
         hot, watch = self.words()
